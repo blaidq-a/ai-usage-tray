@@ -1,6 +1,6 @@
 use crate::gfx::{
-    apply_win11_rounded_corners, is_valid_hwnd, read_clipboard, status_color, to_wide, Align,
-    Canvas, ThemeColors,
+    apply_win11_rounded_corners, dpi_scale, is_valid_hwnd, read_clipboard, rgb, status_color,
+    to_wide, with_alpha, Align, Canvas, ThemeColors,
 };
 use crate::i18n;
 use crate::models::{save_settings, AppSettings, ProviderUsage};
@@ -8,29 +8,34 @@ use crate::providers;
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, InvalidateRect, SelectObject, PAINTSTRUCT, SRCCOPY,
+    EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SelectObject, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, LoadCursorW, PostMessageW,
-    RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, HTCAPTION, IDC_ARROW, IDC_HAND, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
-    WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT,
-    WNDCLASSW, WS_POPUP,
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, LoadCursorW, LoadIconW,
+    PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, IDC_ARROW, IDC_HAND, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
+    WM_PAINT, WNDCLASSW, WS_POPUP,
+};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 pub const WM_APP_SETTINGS_CHANGED: u32 = 0x8000 + 21;
 const WM_TEST_DONE: u32 = 0x8000 + 22;
 
-const WIN_W: i32 = 560;
-const WIN_H: i32 = 540;
-const HEADER_H: i32 = 46;
-const TABS_H: i32 = 38;
-const FOOTER_H: i32 = 44;
+const WIN_W: f32 = 572.0;
+const WIN_H: f32 = 556.0;
+const HEADER_H: f32 = 48.0;
+const TABS_H: f32 = 40.0;
+const FOOTER_H: f32 = 48.0;
 
 #[derive(Clone)]
 enum SAction {
@@ -79,7 +84,7 @@ struct SettingsState {
     active_tab: usize,
     hover_idx: Option<usize>,
     hits: Vec<Hit>,
-    test_status: HashMap<String, (String, String)>, // id -> (status_code, label)
+    test_status: HashMap<String, (String, String)>,
 }
 
 static SSTATE: OnceLock<Mutex<SettingsState>> = OnceLock::new();
@@ -117,7 +122,12 @@ pub fn sync_from_main(settings: &AppSettings, results: &[ProviderUsage]) {
     }
 }
 
-pub fn open_settings(main_hwnd: HWND, settings: &AppSettings, results: &[ProviderUsage], tab: usize) {
+pub fn open_settings(
+    main_hwnd: HWND,
+    settings: &AppSettings,
+    results: &[ProviderUsage],
+    tab: usize,
+) {
     let existing = {
         let mut st = sstate().lock().unwrap_or_else(|e| e.into_inner());
         st.main_hwnd = main_hwnd as usize;
@@ -150,7 +160,7 @@ pub fn open_settings(main_hwnd: HWND, settings: &AppSettings, results: &[Provide
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: ptr::null_mut(),
+            hIcon: LoadIconW(hinst, 1usize as *const u16),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
             hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
@@ -158,25 +168,36 @@ pub fn open_settings(main_hwnd: HWND, settings: &AppSettings, results: &[Provide
         };
         RegisterClassW(&wc);
 
-        let sx = GetSystemMetrics(SM_CXSCREEN);
-        let sy = GetSystemMetrics(SM_CYSCREEN);
-        let x = (sx - WIN_W) / 2;
-        let y = (sy - WIN_H) / 2;
-
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
             to_wide("AI Usage Settings").as_ptr(),
             WS_POPUP,
-            x,
-            y,
-            WIN_W,
-            WIN_H,
+            0,
+            0,
+            WIN_W as i32,
+            WIN_H as i32,
             ptr::null_mut(),
             ptr::null_mut(),
             hinst,
             ptr::null(),
         );
+
+        let scale = dpi_scale(hwnd);
+        let pw = (WIN_W * scale).round() as i32;
+        let ph = (WIN_H * scale).round() as i32;
+
+        // Center on the active monitor where the cursor is
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(hmon, &mut mi);
+        let wa = mi.rcWork;
+        let x = wa.left + ((wa.right - wa.left) - pw) / 2;
+        let y = wa.top + ((wa.bottom - wa.top) - ph) / 2;
+        SetWindowPos(hwnd, ptr::null_mut(), x, y, pw, ph, SWP_NOZORDER);
 
         let th = ThemeColors::for_mode(&settings.theme_mode);
         apply_win11_rounded_corners(hwnd, th.border_ref);
@@ -194,6 +215,7 @@ pub fn open_settings(main_hwnd: HWND, settings: &AppSettings, results: &[Provide
 fn draw_segmented(
     c: &Canvas,
     hits: &mut Vec<Hit>,
+    hov: Option<usize>,
     x: f32,
     y: f32,
     w: f32,
@@ -201,14 +223,19 @@ fn draw_segmented(
     items: &[(&str, bool, SAction)],
     th: &ThemeColors,
 ) {
-    c.fill_round_rect(x, y, w, h, 7.0, th.card);
-    c.stroke_round_rect(x, y, w, h, 7.0, th.border, 1.0);
+    c.fill_round_rect(x, y, w, h, 8.0, th.card);
+    c.stroke_round_rect(x, y, w, h, 8.0, th.border, 1.0);
     let sw = w / items.len() as f32;
     for (i, (lbl, active, act)) in items.iter().enumerate() {
-        let bx = x + i as f32 * sw + 2.0;
-        let bw = sw - 4.0;
+        let bx = x + i as f32 * sw + 2.5;
+        let bw = sw - 5.0;
+        let idx = hits.len();
+        let is_hov = hov == Some(idx);
         if *active {
-            c.fill_round_rect(bx, y + 2.0, bw, h - 4.0, 5.0, th.surface_hover);
+            c.fill_round_rect(bx, y + 2.5, bw, h - 5.0, 6.0, th.surface_hover);
+            c.stroke_round_rect(bx, y + 2.5, bw, h - 5.0, 6.0, th.border, 1.0);
+        } else if is_hov {
+            c.fill_round_rect(bx, y + 2.5, bw, h - 5.0, 6.0, th.surface);
         }
         c.draw_text(
             lbl,
@@ -216,9 +243,9 @@ fn draw_segmented(
             y,
             bw,
             h,
-            11.0,
+            11.2,
             *active,
-            if *active { th.text } else { th.muted },
+            if *active || is_hov { th.text } else { th.muted },
             Align::Center,
         );
         hits.push(Hit {
@@ -234,6 +261,7 @@ fn draw_segmented(
 fn draw_toggle_row(
     c: &Canvas,
     hits: &mut Vec<Hit>,
+    hov: Option<usize>,
     y: f32,
     w: f32,
     label: &str,
@@ -241,14 +269,79 @@ fn draw_toggle_row(
     act: SAction,
     th: &ThemeColors,
 ) {
-    c.draw_text(label, 22.0, y, w - 90.0, 28.0, 12.0, false, th.text, Align::Left);
-    let tx = w - 58.0;
-    c.draw_toggle(tx, y + 4.0, checked, th);
-    hits.push(Hit {
-        x: tx - 4.0,
+    let idx = hits.len();
+    let is_hov = hov == Some(idx);
+    if is_hov {
+        c.fill_round_rect(14.0, y - 1.0, w - 28.0, 30.0, 7.0, with_alpha(th.surface, 130));
+    }
+    c.draw_text(
+        label,
+        24.0,
         y,
-        w: 44.0,
-        h: 28.0,
+        w - 94.0,
+        28.0,
+        12.0,
+        false,
+        th.text,
+        Align::Left,
+    );
+    let tx = w - 62.0;
+    c.draw_toggle(tx, y + 3.5, checked, is_hov, th);
+    hits.push(Hit {
+        x: 14.0,
+        y: y - 1.0,
+        w: w - 28.0,
+        h: 30.0,
+        action: act,
+    });
+}
+
+fn draw_button(
+    c: &Canvas,
+    hits: &mut Vec<Hit>,
+    hov: Option<usize>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    text_col: u32,
+    accent_fill: bool,
+    act: SAction,
+    th: &ThemeColors,
+) {
+    let idx = hits.len();
+    let is_hov = hov == Some(idx);
+    if accent_fill {
+        let bg = if is_hov { rgb(255, 132, 42) } else { th.accent };
+        c.fill_round_rect(x, y, w, h, 7.0, bg);
+    } else {
+        c.fill_round_rect(
+            x,
+            y,
+            w,
+            h,
+            7.0,
+            if is_hov { th.surface_hover } else { th.surface },
+        );
+        c.stroke_round_rect(x, y, w, h, 7.0, th.border, 1.0);
+    }
+    c.draw_text(
+        label,
+        x,
+        y,
+        w,
+        h,
+        11.0,
+        accent_fill,
+        if is_hov && !accent_fill { th.text } else { text_col },
+        Align::Center,
+    );
+    hits.push(Hit {
+        x,
+        y,
+        w,
+        h,
         action: act,
     });
 }
@@ -259,18 +352,47 @@ fn paint_settings(hwnd: HWND) {
         let hdc = BeginPaint(hwnd, &mut ps);
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
-        let w = rc.right - rc.left;
-        let h = rc.bottom - rc.top;
-        if w <= 0 || h <= 0 {
+        let pw = rc.right - rc.left;
+        let ph = rc.bottom - rc.top;
+        if pw <= 0 || ph <= 0 {
             EndPaint(hwnd, &ps);
             return;
         }
 
+        let scale = dpi_scale(hwnd);
+        let wf = pw as f32 / scale;
+        let hf = ph as f32 / scale;
+
         let mem_dc = CreateCompatibleDC(hdc);
-        let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+        let mem_bmp = CreateCompatibleBitmap(hdc, pw, ph);
         let old_bmp = SelectObject(mem_dc, mem_bmp);
 
         if let Some(c) = Canvas::from_hdc(mem_dc) {
+            c.set_scale(scale);
+            draw_settings_on_canvas(&c, wf, hf);
+        }
+
+        BitBlt(hdc, 0, 0, pw, ph, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(mem_bmp);
+        DeleteDC(mem_dc);
+        EndPaint(hwnd, &ps);
+    }
+}
+
+pub fn render_demo_settings(settings: &AppSettings, tab: usize, path: &str) {
+    {
+        let mut st = sstate().lock().unwrap_or_else(|e| e.into_inner());
+        st.settings = settings.clone();
+        st.active_tab = tab;
+        st.hover_idx = None;
+    }
+    crate::gfx::render_canvas_to_bmp(WIN_W, WIN_H, 2.0, path, |c| {
+        draw_settings_on_canvas(c, WIN_W, WIN_H);
+    });
+}
+
+fn draw_settings_on_canvas(c: &Canvas, wf: f32, hf: f32) {
             let mut st = sstate().lock().unwrap_or_else(|e| e.into_inner());
             let s = st.settings.clone();
             let tab = st.active_tab;
@@ -282,13 +404,13 @@ fn paint_settings(hwnd: HWND) {
             c.clear(th.bg);
 
             // Header
-            c.draw_icon("app", 18, 12, 22);
+            c.draw_icon("app", 18.0, 13.0, 22.0);
             c.draw_text(
                 i18n::pick("AI Usage — Settings", "AI Usage — Ayarlar"),
                 48.0,
                 0.0,
                 320.0,
-                HEADER_H as f32,
+                HEADER_H,
                 14.0,
                 true,
                 th.text,
@@ -297,34 +419,25 @@ fn paint_settings(hwnd: HWND) {
             hits.push(Hit {
                 x: 0.0,
                 y: 0.0,
-                w: (w - 48) as f32,
-                h: HEADER_H as f32,
+                w: wf - 50.0,
+                h: HEADER_H,
                 action: SAction::DragHeader,
             });
 
             let close_i = hits.len();
-            if hov == Some(close_i) {
-                c.fill_round_rect((w - 40) as f32, 9.0, 28.0, 28.0, 6.0, th.surface);
+            let close_hov = hov == Some(close_i);
+            if close_hov {
+                c.fill_round_rect(wf - 42.0, 10.0, 28.0, 28.0, 7.0, with_alpha(th.red, 36));
             }
-            c.draw_text(
-                "✕",
-                (w - 40) as f32,
-                9.0,
-                28.0,
-                28.0,
-                12.5,
-                false,
-                if hov == Some(close_i) { th.text } else { th.muted },
-                Align::Center,
-            );
+            c.draw_icon_close(wf - 28.0, 24.0, if close_hov { th.red } else { th.muted });
             hits.push(Hit {
-                x: (w - 40) as f32,
-                y: 9.0,
+                x: wf - 42.0,
+                y: 10.0,
                 w: 28.0,
                 h: 28.0,
                 action: SAction::Close,
             });
-            c.draw_line(0.0, (HEADER_H - 1) as f32, w as f32, (HEADER_H - 1) as f32, th.border, 1.0);
+            c.draw_line(0.0, HEADER_H - 0.5, wf, HEADER_H - 0.5, th.border_subtle, 1.0);
 
             // Tabs
             let tab_names = [
@@ -333,67 +446,72 @@ fn paint_settings(hwnd: HWND) {
                 i18n::pick("Connections", "Bağlantılar"),
                 i18n::pick("Alerts & Icon", "Uyarılar & İkon"),
             ];
-            let tw = (w - 36) as f32 / 4.0;
+            let tw = (wf - 36.0) / 4.0;
             for (i, tname) in tab_names.iter().enumerate() {
                 let tx = 18.0 + i as f32 * tw;
-                let ty = HEADER_H as f32;
+                let ty = HEADER_H;
                 let active = tab == i;
+                let idx = hits.len();
+                let is_hov = hov == Some(idx);
+                if is_hov && !active {
+                    c.fill_round_rect(tx + 4.0, ty + 6.0, tw - 8.0, TABS_H - 12.0, 6.0, th.surface);
+                }
                 c.draw_text(
                     tname,
                     tx,
                     ty,
                     tw,
-                    TABS_H as f32,
+                    TABS_H,
                     12.0,
                     active,
-                    if active { th.text } else { th.muted },
+                    if active || is_hov { th.text } else { th.muted },
                     Align::Center,
                 );
                 if active {
-                    c.fill_rect(tx + 12.0, ty + TABS_H as f32 - 2.0, tw - 24.0, 2.0, th.accent);
+                    c.fill_round_rect(tx + 16.0, ty + TABS_H - 2.5, tw - 32.0, 2.5, 1.2, th.accent);
                 }
                 hits.push(Hit {
                     x: tx,
                     y: ty,
                     w: tw,
-                    h: TABS_H as f32,
+                    h: TABS_H,
                     action: SAction::Tab(i),
                 });
             }
-            let body_top = (HEADER_H + TABS_H) as f32;
-            c.draw_line(0.0, body_top, w as f32, body_top, th.border, 1.0);
+            let body_top = HEADER_H + TABS_H;
+            c.draw_line(0.0, body_top, wf, body_top, th.border_subtle, 1.0);
 
-            // Body content by tab
-            let mut y = body_top + 14.0;
-            let wf = w as f32;
+            let mut y = body_top + 16.0;
 
             match tab {
                 0 => {
                     // GENERAL
-                    c.draw_text(i18n::pick("Language", "Dil"), 22.0, y, 160.0, 28.0, 12.0, false, th.muted, Align::Left);
+                    c.draw_text(i18n::pick("Language", "Dil"), 24.0, y, 160.0, 30.0, 12.0, false, th.muted, Align::Left);
                     draw_segmented(
                         &c,
                         &mut hits,
+                        hov,
                         220.0,
                         y,
-                        wf - 242.0,
-                        28.0,
+                        wf - 244.0,
+                        30.0,
                         &[
                             ("English", !s.language.eq_ignore_ascii_case("tr"), SAction::SetLang("en".into())),
                             ("Türkçe", s.language.eq_ignore_ascii_case("tr"), SAction::SetLang("tr".into())),
                         ],
                         &th,
                     );
-                    y += 38.0;
+                    y += 40.0;
 
-                    c.draw_text(i18n::pick("Theme", "Tema"), 22.0, y, 160.0, 28.0, 12.0, false, th.muted, Align::Left);
+                    c.draw_text(i18n::pick("Theme", "Tema"), 24.0, y, 160.0, 30.0, 12.0, false, th.muted, Align::Left);
                     draw_segmented(
                         &c,
                         &mut hits,
+                        hov,
                         220.0,
                         y,
-                        wf - 242.0,
-                        28.0,
+                        wf - 244.0,
+                        30.0,
                         &[
                             ("Charcoal", s.theme_mode == "charcoal", SAction::SetTheme("charcoal".into())),
                             ("OLED", s.theme_mode == "oled", SAction::SetTheme("oled".into())),
@@ -401,16 +519,17 @@ fn paint_settings(hwnd: HWND) {
                         ],
                         &th,
                     );
-                    y += 38.0;
+                    y += 40.0;
 
-                    c.draw_text(i18n::pick("Auto-refresh", "Otomatik yenileme"), 22.0, y, 160.0, 28.0, 12.0, false, th.muted, Align::Left);
+                    c.draw_text(i18n::pick("Auto-refresh", "Otomatik yenileme"), 24.0, y, 160.0, 30.0, 12.0, false, th.muted, Align::Left);
                     draw_segmented(
                         &c,
                         &mut hits,
+                        hov,
                         220.0,
                         y,
-                        wf - 242.0,
-                        28.0,
+                        wf - 244.0,
+                        30.0,
                         &[
                             ("2m", s.refresh_interval_minutes == 2, SAction::SetRefresh(2)),
                             ("5m", s.refresh_interval_minutes == 5, SAction::SetRefresh(5)),
@@ -419,54 +538,55 @@ fn paint_settings(hwnd: HWND) {
                         ],
                         &th,
                     );
-                    y += 38.0;
+                    y += 40.0;
 
-                    c.draw_text(i18n::pick("Quota display", "Kota gösterimi"), 22.0, y, 160.0, 28.0, 12.0, false, th.muted, Align::Left);
+                    c.draw_text(i18n::pick("Quota display", "Kota gösterimi"), 24.0, y, 160.0, 30.0, 12.0, false, th.muted, Align::Left);
                     draw_segmented(
                         &c,
                         &mut hits,
+                        hov,
                         220.0,
                         y,
-                        wf - 242.0,
-                        28.0,
+                        wf - 244.0,
+                        30.0,
                         &[
                             (i18n::pick("Remaining", "Kalan"), !s.show_used_instead_of_remaining, SAction::SetShowUsed(false)),
                             (i18n::pick("Used", "Kullanılan"), s.show_used_instead_of_remaining, SAction::SetShowUsed(true)),
                         ],
                         &th,
                     );
-                    y += 42.0;
+                    y += 44.0;
 
-                    c.draw_line(22.0, y - 4.0, wf - 22.0, y - 4.0, th.border, 1.0);
-                    y += 4.0;
+                    c.draw_line(24.0, y - 6.0, wf - 24.0, y - 6.0, th.border_subtle, 1.0);
+                    y += 2.0;
 
-                    draw_toggle_row(&c, &mut hits, y, wf, i18n::pick("Compact flyout mode", "Kompakt panel modu"), s.compact_mode, SAction::ToggleCompact, &th);
-                    y += 32.0;
-                    draw_toggle_row(&c, &mut hits, y, wf, i18n::pick("Show pace markers on bars", "Çubuklarda hız işaretçisi göster"), s.show_pace_markers, SAction::TogglePaceMarkers, &th);
-                    y += 32.0;
-                    draw_toggle_row(&c, &mut hits, y, wf, i18n::pick("Show burn-rate warnings", "Erken tükenme uyarısı göster"), s.show_pace_warnings, SAction::TogglePaceWarnings, &th);
-                    y += 32.0;
-                    draw_toggle_row(&c, &mut hits, y, wf, i18n::pick("Show 7-day local usage stats", "7 günlük yerel kullanım grafiği"), s.show_local_stats, SAction::ToggleLocalStats, &th);
-                    y += 32.0;
-                    draw_toggle_row(&c, &mut hits, y, wf, i18n::pick("Show clock time in reset countdown", "Yenilenme saatini göster"), s.show_clock_in_reset, SAction::ToggleClockReset, &th);
-                    y += 32.0;
-                    draw_toggle_row(&c, &mut hits, y, wf, i18n::pick("Global hotkey (Ctrl+Alt+U)", "Global kısayol (Ctrl+Alt+U)"), s.enable_global_hotkey, SAction::ToggleHotkey, &th);
-                    y += 32.0;
-                    draw_toggle_row(&c, &mut hits, y, wf, i18n::pick("Start with Windows", "Windows ile başlat"), s.start_with_windows, SAction::ToggleStartup, &th);
+                    draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Compact flyout mode", "Kompakt panel modu"), s.compact_mode, SAction::ToggleCompact, &th);
+                    y += 33.0;
+                    draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Show pace markers on bars", "Çubuklarda hız işaretçisi göster"), s.show_pace_markers, SAction::TogglePaceMarkers, &th);
+                    y += 33.0;
+                    draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Show burn-rate warnings", "Erken tükenme uyarısı göster"), s.show_pace_warnings, SAction::TogglePaceWarnings, &th);
+                    y += 33.0;
+                    draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Show 7-day local usage stats", "7 günlük yerel kullanım grafiği"), s.show_local_stats, SAction::ToggleLocalStats, &th);
+                    y += 33.0;
+                    draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Show clock time in reset countdown", "Yenilenme saatini göster"), s.show_clock_in_reset, SAction::ToggleClockReset, &th);
+                    y += 33.0;
+                    draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Global hotkey (Ctrl+Alt+U)", "Global kısayol (Ctrl+Alt+U)"), s.enable_global_hotkey, SAction::ToggleHotkey, &th);
+                    y += 33.0;
+                    draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Start with Windows", "Windows ile başlat"), s.start_with_windows, SAction::ToggleStartup, &th);
                 }
                 1 => {
                     // PROVIDERS
                     for (idx, p) in s.providers.iter().enumerate() {
-                        c.fill_round_rect(18.0, y, wf - 36.0, 40.0, 8.0, th.card);
-                        c.stroke_round_rect(18.0, y, wf - 36.0, 40.0, 8.0, th.border, 1.0);
-                        c.draw_icon(&p.id, 28, (y + 10.0) as i32, 20);
+                        c.fill_round_rect(18.0, y, wf - 36.0, 42.0, 9.0, th.card);
+                        c.stroke_round_rect(18.0, y, wf - 36.0, 42.0, 9.0, th.border_subtle, 1.0);
+                        c.draw_icon(&p.id, 28.0, y + 11.0, 20.0);
                         c.draw_text(
                             providers::provider_display_name(&p.id),
                             56.0,
-                            y + 3.0,
+                            y + 4.0,
                             180.0,
                             18.0,
-                            12.0,
+                            12.2,
                             true,
                             th.text,
                             Align::Left,
@@ -474,46 +594,89 @@ fn paint_settings(hwnd: HWND) {
                         c.draw_text(
                             &providers::provider_auth_hint(&p.id),
                             56.0,
-                            y + 20.0,
+                            y + 22.0,
                             310.0,
-                            16.0,
-                            10.0,
+                            15.0,
+                            10.2,
                             false,
                             th.dim,
                             Align::Left,
                         );
 
-                        // Up / Down arrows
-                        let ux = wf - 122.0;
-                        c.draw_text("↑", ux, y + 8.0, 22.0, 24.0, 12.0, false, if idx > 0 { th.muted } else { th.border }, Align::Center);
-                        if idx > 0 {
-                            hits.push(Hit { x: ux, y: y + 6.0, w: 22.0, h: 28.0, action: SAction::MoveProviderUp(idx) });
+                        // Up arrow button
+                        let ux = wf - 126.0;
+                        let u_idx = hits.len();
+                        let u_hov = idx > 0 && hov == Some(u_idx);
+                        if u_hov {
+                            c.fill_round_rect(ux, y + 9.0, 24.0, 24.0, 6.0, th.surface);
                         }
-                        let dx = wf - 98.0;
-                        c.draw_text("↓", dx, y + 8.0, 22.0, 24.0, 12.0, false, if idx + 1 < s.providers.len() { th.muted } else { th.border }, Align::Center);
-                        if idx + 1 < s.providers.len() {
-                            hits.push(Hit { x: dx, y: y + 6.0, w: 22.0, h: 28.0, action: SAction::MoveProviderDown(idx) });
+                        c.draw_icon_arrow(
+                            ux + 12.0,
+                            y + 21.0,
+                            true,
+                            if idx > 0 {
+                                if u_hov { th.text } else { th.muted }
+                            } else {
+                                th.border
+                            },
+                        );
+                        if idx > 0 {
+                            hits.push(Hit {
+                                x: ux,
+                                y: y + 9.0,
+                                w: 24.0,
+                                h: 24.0,
+                                action: SAction::MoveProviderUp(idx),
+                            });
                         }
 
-                        c.draw_toggle(wf - 66.0, y + 10.0, p.enabled, &th);
+                        // Down arrow button
+                        let dx = wf - 98.0;
+                        let d_idx = hits.len();
+                        let d_hov = idx + 1 < s.providers.len() && hov == Some(d_idx);
+                        if d_hov {
+                            c.fill_round_rect(dx, y + 9.0, 24.0, 24.0, 6.0, th.surface);
+                        }
+                        c.draw_icon_arrow(
+                            dx + 12.0,
+                            y + 21.0,
+                            false,
+                            if idx + 1 < s.providers.len() {
+                                if d_hov { th.text } else { th.muted }
+                            } else {
+                                th.border
+                            },
+                        );
+                        if idx + 1 < s.providers.len() {
+                            hits.push(Hit {
+                                x: dx,
+                                y: y + 9.0,
+                                w: 24.0,
+                                h: 24.0,
+                                action: SAction::MoveProviderDown(idx),
+                            });
+                        }
+
+                        let t_idx = hits.len();
+                        c.draw_toggle(wf - 66.0, y + 10.5, p.enabled, hov == Some(t_idx), &th);
                         hits.push(Hit {
                             x: wf - 70.0,
-                            y: y + 6.0,
-                            w: 44.0,
+                            y: y + 7.0,
+                            w: 46.0,
                             h: 28.0,
                             action: SAction::ToggleProvider(p.id.clone()),
                         });
-                        y += 46.0;
+                        y += 47.0;
                     }
 
                     // Antigravity model groups card
                     y += 4.0;
-                    c.fill_round_rect(18.0, y, wf - 36.0, 68.0, 8.0, th.card);
-                    c.stroke_round_rect(18.0, y, wf - 36.0, 68.0, 8.0, th.border, 1.0);
+                    c.fill_round_rect(18.0, y, wf - 36.0, 68.0, 9.0, th.card);
+                    c.stroke_round_rect(18.0, y, wf - 36.0, 68.0, 9.0, th.border_subtle, 1.0);
                     c.draw_text(
                         i18n::pick("Antigravity Model Groups", "Antigravity Model Grupları"),
                         28.0,
-                        y + 6.0,
+                        y + 7.0,
                         260.0,
                         20.0,
                         11.5,
@@ -521,27 +684,31 @@ fn paint_settings(hwnd: HWND) {
                         th.muted,
                         Align::Left,
                     );
-                    c.draw_text(i18n::pick("Gemini models", "Gemini modelleri"), 28.0, y + 34.0, 130.0, 24.0, 11.5, false, th.text, Align::Left);
-                    c.draw_toggle(165.0, y + 36.0, s.antigravity_show_gemini, &th);
-                    hits.push(Hit { x: 160.0, y: y + 32.0, w: 46.0, h: 28.0, action: SAction::ToggleAgGemini });
+                    c.fill_circle(32.0, y + 46.0, 3.2, th.blue);
+                    c.draw_text(i18n::pick("Gemini models", "Gemini modelleri"), 42.0, y + 34.0, 125.0, 24.0, 11.5, false, th.text, Align::Left);
+                    let g_idx = hits.len();
+                    c.draw_toggle(172.0, y + 35.5, s.antigravity_show_gemini, hov == Some(g_idx), &th);
+                    hits.push(Hit { x: 168.0, y: y + 32.0, w: 46.0, h: 28.0, action: SAction::ToggleAgGemini });
 
-                    c.draw_text(i18n::pick("Claude & GPT models", "Claude & GPT modelleri"), 245.0, y + 34.0, 165.0, 24.0, 11.5, false, th.text, Align::Left);
-                    c.draw_toggle(420.0, y + 36.0, s.antigravity_show_claude_gpt, &th);
-                    hits.push(Hit { x: 415.0, y: y + 32.0, w: 46.0, h: 28.0, action: SAction::ToggleAgClaude });
+                    c.fill_circle(254.0, y + 46.0, 3.2, th.accent);
+                    c.draw_text(i18n::pick("Claude & GPT models", "Claude & GPT modelleri"), 264.0, y + 34.0, 158.0, 24.0, 11.5, false, th.text, Align::Left);
+                    let c_idx = hits.len();
+                    c.draw_toggle(428.0, y + 35.5, s.antigravity_show_claude_gpt, hov == Some(c_idx), &th);
+                    hits.push(Hit { x: 424.0, y: y + 32.0, w: 46.0, h: 28.0, action: SAction::ToggleAgClaude });
                 }
                 2 => {
                     // CONNECTIONS
                     for p in &s.providers {
-                        c.fill_round_rect(18.0, y, wf - 36.0, 48.0, 8.0, th.card);
-                        c.stroke_round_rect(18.0, y, wf - 36.0, 48.0, 8.0, th.border, 1.0);
-                        c.draw_icon(&p.id, 28, (y + 14.0) as i32, 20);
+                        c.fill_round_rect(18.0, y, wf - 36.0, 50.0, 9.0, th.card);
+                        c.stroke_round_rect(18.0, y, wf - 36.0, 50.0, 9.0, th.border_subtle, 1.0);
+                        c.draw_icon(&p.id, 28.0, y + 15.0, 20.0);
                         c.draw_text(
                             providers::provider_display_name(&p.id),
                             56.0,
-                            y + 6.0,
+                            y + 7.0,
                             140.0,
                             18.0,
-                            12.0,
+                            12.2,
                             true,
                             th.text,
                             Align::Left,
@@ -552,50 +719,92 @@ fn paint_settings(hwnd: HWND) {
                             .cloned()
                             .unwrap_or_else(|| ("idle".into(), providers::provider_auth_hint(&p.id)));
                         let scol = if scode == "idle" { th.dim } else { status_color(&scode, &th) };
-                        c.draw_text(&slbl, 56.0, y + 25.0, 220.0, 16.0, 10.0, false, scol, Align::Left);
+                        c.draw_text(&slbl, 56.0, y + 26.0, 224.0, 16.0, 10.2, false, scol, Align::Left);
 
-                        // Right action buttons
                         let mut rx = wf - 28.0;
 
-                        // Test button
-                        rx -= 54.0;
-                        c.fill_round_rect(rx, y + 11.0, 54.0, 26.0, 6.0, th.surface);
-                        c.draw_text(i18n::pick("Test", "Test"), rx, y + 11.0, 54.0, 26.0, 11.0, false, th.text, Align::Center);
-                        hits.push(Hit { x: rx, y: y + 11.0, w: 54.0, h: 26.0, action: SAction::TestProvider(p.id.clone()) });
+                        rx -= 56.0;
+                        draw_button(
+                            &c,
+                            &mut hits,
+                            hov,
+                            rx,
+                            y + 12.0,
+                            56.0,
+                            26.0,
+                            i18n::pick("Test", "Test"),
+                            th.text,
+                            false,
+                            SAction::TestProvider(p.id.clone()),
+                            &th,
+                        );
 
-                        // Sign In / Open button
-                        rx -= 76.0;
-                        c.fill_round_rect(rx, y + 11.0, 70.0, 26.0, 6.0, th.surface);
-                        c.draw_text(i18n::pick("Sign in", "Giriş yap"), rx, y + 11.0, 70.0, 26.0, 11.0, false, th.muted, Align::Center);
-                        hits.push(Hit { x: rx, y: y + 11.0, w: 70.0, h: 26.0, action: SAction::LoginProvider(p.id.clone()) });
+                        rx -= 78.0;
+                        draw_button(
+                            &c,
+                            &mut hits,
+                            hov,
+                            rx,
+                            y + 12.0,
+                            72.0,
+                            26.0,
+                            i18n::pick("Sign in", "Giriş yap"),
+                            th.muted,
+                            false,
+                            SAction::LoginProvider(p.id.clone()),
+                            &th,
+                        );
 
-                        // Paste / Clear token for manual-token providers
                         if providers::provider_needs_manual_token(&p.id) {
                             let has_tok = !p.token.trim().is_empty();
                             rx -= 88.0;
-                            c.fill_round_rect(rx, y + 11.0, 82.0, 26.0, 6.0, th.surface);
                             if has_tok {
-                                c.draw_text(i18n::pick("Clear key", "Sil"), rx, y + 11.0, 82.0, 26.0, 10.5, false, th.red, Align::Center);
-                                hits.push(Hit { x: rx, y: y + 11.0, w: 82.0, h: 26.0, action: SAction::ClearToken(p.id.clone()) });
+                                draw_button(
+                                    &c,
+                                    &mut hits,
+                                    hov,
+                                    rx,
+                                    y + 12.0,
+                                    82.0,
+                                    26.0,
+                                    i18n::pick("Clear key", "Sil"),
+                                    th.red,
+                                    false,
+                                    SAction::ClearToken(p.id.clone()),
+                                    &th,
+                                );
                             } else {
-                                c.draw_text(i18n::pick("Paste key", "Yapıştır"), rx, y + 11.0, 82.0, 26.0, 10.5, false, th.accent, Align::Center);
-                                hits.push(Hit { x: rx, y: y + 11.0, w: 82.0, h: 26.0, action: SAction::PasteToken(p.id.clone()) });
+                                draw_button(
+                                    &c,
+                                    &mut hits,
+                                    hov,
+                                    rx,
+                                    y + 12.0,
+                                    82.0,
+                                    26.0,
+                                    i18n::pick("Paste key", "Yapıştır"),
+                                    th.accent,
+                                    false,
+                                    SAction::PasteToken(p.id.clone()),
+                                    &th,
+                                );
                             }
                         }
 
-                        y += 54.0;
+                        y += 56.0;
                     }
                 }
                 _ => {
                     // ALERTS & ICON
-                    c.draw_text(i18n::pick("Tray icon style", "Tepsi ikonu stili"), 22.0, y, 160.0, 28.0, 12.0, false, th.muted, Align::Left);
+                    c.draw_text(i18n::pick("Tray icon style", "Tepsi ikonu stili"), 24.0, y, 160.0, 30.0, 12.0, false, th.muted, Align::Left);
                     draw_segmented(
                         &c,
                         &mut hits,
-                        200.0,
+                        hov,
+                        204.0,
                         y,
-                        wf - 222.0,
-                        28.0,
+                        wf - 228.0,
+                        30.0,
                         &[
                             (i18n::pick("Lowest %", "En düşük %"), s.tray_icon_mode == "lowest", SAction::SetTrayMode("lowest".into())),
                             (i18n::pick("Dual", "İkili"), s.tray_icon_mode == "dual", SAction::SetTrayMode("dual".into())),
@@ -604,19 +813,20 @@ fn paint_settings(hwnd: HWND) {
                         ],
                         &th,
                     );
-                    y += 48.0;
+                    y += 50.0;
 
-                    draw_toggle_row(&c, &mut hits, y, wf, i18n::pick("Notify when quota is low", "Kota azalınca bildirim gönder"), s.notify_low_limit, SAction::ToggleNotifyLow, &th);
-                    y += 38.0;
+                    draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Notify when quota is low", "Kota azalınca bildirim gönder"), s.notify_low_limit, SAction::ToggleNotifyLow, &th);
+                    y += 40.0;
 
-                    c.draw_text(i18n::pick("Low quota threshold", "Düşük kota eşiği"), 22.0, y, 160.0, 28.0, 12.0, false, th.muted, Align::Left);
+                    c.draw_text(i18n::pick("Low quota threshold", "Düşük kota eşiği"), 24.0, y, 160.0, 30.0, 12.0, false, th.muted, Align::Left);
                     draw_segmented(
                         &c,
                         &mut hits,
-                        200.0,
+                        hov,
+                        204.0,
                         y,
-                        wf - 222.0,
-                        28.0,
+                        wf - 228.0,
+                        30.0,
                         &[
                             ("10%", s.low_limit_threshold_percent == 10, SAction::SetThreshold(10)),
                             ("15%", s.low_limit_threshold_percent == 15, SAction::SetThreshold(15)),
@@ -625,56 +835,43 @@ fn paint_settings(hwnd: HWND) {
                         ],
                         &th,
                     );
-                    y += 44.0;
+                    y += 46.0;
 
-                    draw_toggle_row(&c, &mut hits, y, wf, i18n::pick("Notify when quota resets", "Kota yenilenince bildirim gönder"), s.notify_on_reset, SAction::ToggleNotifyReset, &th);
+                    draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Notify when quota resets", "Kota yenilenince bildirim gönder"), s.notify_on_reset, SAction::ToggleNotifyReset, &th);
                 }
             }
 
             // Footer
-            let fy = (h - FOOTER_H) as f32;
-            c.fill_rect(0.0, fy, wf, FOOTER_H as f32, th.bg);
-            c.draw_line(0.0, fy, wf, fy, th.border, 1.0);
+            let fy = hf - FOOTER_H;
+            c.fill_rect(0.0, fy, wf, FOOTER_H, th.bg);
+            c.draw_line(0.0, fy + 0.5, wf, fy + 0.5, th.border_subtle, 1.0);
             c.draw_text(
                 i18n::pick("Changes save automatically", "Değişiklikler otomatik kaydedilir"),
-                22.0,
+                24.0,
                 fy,
                 280.0,
-                FOOTER_H as f32,
+                FOOTER_H,
                 11.0,
                 false,
                 th.dim,
                 Align::Left,
             );
-            c.fill_round_rect(wf - 104.0, fy + 8.0, 84.0, 28.0, 6.0, th.accent);
-            c.draw_text(
-                i18n::pick("Done", "Tamam"),
-                wf - 104.0,
-                fy + 8.0,
-                84.0,
+            draw_button(
+                &c,
+                &mut hits,
+                hov,
+                wf - 108.0,
+                fy + 10.0,
+                88.0,
                 28.0,
-                11.5,
+                i18n::pick("Done", "Tamam"),
+                rgb(255, 255, 255),
                 true,
-                crate::gfx::rgb(255, 255, 255),
-                Align::Center,
+                SAction::Close,
+                &th,
             );
-            hits.push(Hit {
-                x: wf - 104.0,
-                y: fy + 8.0,
-                w: 84.0,
-                h: 28.0,
-                action: SAction::Close,
-            });
 
             st.hits = hits;
-        }
-
-        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-        SelectObject(mem_dc, old_bmp);
-        DeleteObject(mem_bmp);
-        DeleteDC(mem_dc);
-        EndPaint(hwnd, &ps);
-    }
 }
 
 fn hit_test(hits: &[Hit], x: f32, y: f32) -> Option<usize> {
@@ -712,9 +909,30 @@ unsafe extern "system" fn settings_wnd_proc(
             InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
+        WM_MOUSELEAVE => {
+            let changed = {
+                let mut st = sstate().lock().unwrap_or_else(|e| e.into_inner());
+                let ch = st.hover_idx.is_some();
+                st.hover_idx = None;
+                ch
+            };
+            if changed {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
         WM_MOUSEMOVE => {
-            let x = (lparam & 0xFFFF) as i16 as f32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut tme);
+
+            let scale = dpi_scale(hwnd);
+            let x = (lparam & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as f32 / scale;
             let (ch, is_btn) = {
                 let mut st = sstate().lock().unwrap_or_else(|e| e.into_inner());
                 let h = hit_test(&st.hits, x, y);
@@ -733,8 +951,9 @@ unsafe extern "system" fn settings_wnd_proc(
             0
         }
         WM_LBUTTONDOWN => {
-            let x = (lparam & 0xFFFF) as i16 as f32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+            let scale = dpi_scale(hwnd);
+            let x = (lparam & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as f32 / scale;
             let action = {
                 let st = sstate().lock().unwrap_or_else(|e| e.into_inner());
                 hit_test(&st.hits, x, y).map(|i| st.hits[i].action.clone())
@@ -776,7 +995,11 @@ unsafe extern "system" fn settings_wnd_proc(
                     std::thread::spawn(move || {
                         let res = providers::fetch_single(&id, &s_clone);
                         let label = if let Some(b) = res.primary_bucket() {
-                            format!("{} ({:.0}%)", i18n::status_display(&res.status_code), b.remaining_pct())
+                            format!(
+                                "{} ({:.0}%)",
+                                i18n::status_display(&res.status_code),
+                                b.remaining_pct()
+                            )
                         } else {
                             i18n::status_display(&res.status_code)
                         };
@@ -861,16 +1084,22 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                         }
                         SAction::ToggleAgGemini => {
-                            st.settings.antigravity_show_gemini = !st.settings.antigravity_show_gemini;
-                            if !st.settings.antigravity_show_gemini && !st.settings.antigravity_show_claude_gpt {
+                            st.settings.antigravity_show_gemini =
+                                !st.settings.antigravity_show_gemini;
+                            if !st.settings.antigravity_show_gemini
+                                && !st.settings.antigravity_show_claude_gpt
+                            {
                                 st.settings.antigravity_show_claude_gpt = true;
                             }
                             changed = true;
                             need_refresh = true;
                         }
                         SAction::ToggleAgClaude => {
-                            st.settings.antigravity_show_claude_gpt = !st.settings.antigravity_show_claude_gpt;
-                            if !st.settings.antigravity_show_gemini && !st.settings.antigravity_show_claude_gpt {
+                            st.settings.antigravity_show_claude_gpt =
+                                !st.settings.antigravity_show_claude_gpt;
+                            if !st.settings.antigravity_show_gemini
+                                && !st.settings.antigravity_show_claude_gpt
+                            {
                                 st.settings.antigravity_show_gemini = true;
                             }
                             changed = true;

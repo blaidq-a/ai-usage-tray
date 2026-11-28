@@ -9,19 +9,23 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
-    FontStyleBold, FontStyleRegular, GdipAddPathArc, GdipClosePathFigure,
-    GdipCreateBitmapFromScan0, GdipCreateBitmapFromStream, GdipCreateFont,
-    GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreateHICONFromBitmap, GdipCreatePath,
-    GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
-    GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawImageRectI, GdipDrawLine, GdipDrawPath,
-    GdipDrawString, GdipFillEllipse, GdipFillPath, GdipFillRectangle, GdipGetImageGraphicsContext,
-    GdipGraphicsClear, GdipMeasureString, GdipSetInterpolationMode, GdipSetSmoothingMode,
-    GdipSetStringFormatAlign, GdipSetStringFormatLineAlign, GdipSetTextRenderingHint,
-    GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap, GpBrush, GpFont,
-    GpFontFamily, GpGraphics, GpImage, GpPath, GpPen, GpStringFormat,
-    InterpolationModeHighQualityBicubic, RectF, SmoothingModeAntiAlias, StringAlignmentCenter,
-    StringAlignmentFar, StringAlignmentNear, TextRenderingHintClearTypeGridFit, UnitPixel,
+    CompositingQualityHighQuality, FillModeAlternate, FontStyleBold, FontStyleRegular,
+    GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromScan0, GdipCreateBitmapFromStream,
+    GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreateHICONFromBitmap,
+    GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush,
+    GdipDeleteFont, GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
+    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawArc, GdipDrawEllipse, GdipDrawImageRect,
+    GdipDrawLine, GdipDrawLines, GdipDrawPath, GdipDrawString, GdipFillEllipse, GdipFillPath,
+    GdipFillPolygon, GdipFillRectangle, GdipGetImageGraphicsContext, GdipGraphicsClear,
+    GdipMeasureString, GdipScaleWorldTransform, GdipSetCompositingQuality,
+    GdipSetInterpolationMode, GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap,
+    GdipSetPixelOffsetMode, GdipSetSmoothingMode, GdipSetStringFormatAlign,
+    GdipSetStringFormatLineAlign, GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup,
+    GdiplusStartupInput, GpBitmap, GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpPath,
+    GpPen, GpStringFormat, InterpolationModeHighQualityBicubic, LineCapRound, LineJoinRound,
+    MatrixOrderPrepend, PixelOffsetModeHighQuality, PointF, RectF, SmoothingModeHighQuality,
+    StringAlignmentCenter, StringAlignmentFar, StringAlignmentNear,
+    TextRenderingHintClearTypeGridFit, UnitPixel,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -36,6 +40,23 @@ extern "system" {
     fn SHCreateMemStream(pinit: *const u8, cbinit: u32) -> *mut c_void;
 }
 
+#[link(name = "user32")]
+extern "system" {
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
+}
+
+pub fn dpi_scale(hwnd: HWND) -> f32 {
+    if hwnd.is_null() {
+        return 1.0;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        1.0
+    } else {
+        (dpi as f32 / 96.0).clamp(1.0, 3.0)
+    }
+}
+
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -46,6 +67,10 @@ pub fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
 
 pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
     argb(255, r, g, b)
+}
+
+pub fn with_alpha(col: u32, a: u8) -> u32 {
+    (col & 0x00FF_FFFF) | ((a as u32) << 24)
 }
 
 pub fn colorref(r: u8, g: u8, b: u8) -> u32 {
@@ -60,6 +85,7 @@ pub struct ThemeColors {
     pub surface: u32,
     pub surface_hover: u32,
     pub border: u32,
+    pub border_subtle: u32,
     pub border_ref: u32,
     pub text: u32,
     pub muted: u32,
@@ -77,62 +103,65 @@ impl ThemeColors {
     pub fn for_mode(mode: &str) -> Self {
         match mode {
             "oled" => Self {
-                bg: rgb(9, 9, 11),
-                bg_ref: colorref(9, 9, 11),
-                card: rgb(15, 16, 20),
-                surface: rgb(22, 24, 31),
-                surface_hover: rgb(32, 35, 45),
-                border: rgb(35, 38, 47),
-                border_ref: colorref(38, 41, 52),
+                bg: rgb(10, 10, 13),
+                bg_ref: colorref(10, 10, 13),
+                card: rgb(16, 17, 22),
+                surface: rgb(24, 26, 33),
+                surface_hover: rgb(35, 38, 48),
+                border: rgb(38, 41, 52),
+                border_subtle: rgb(28, 30, 38),
+                border_ref: colorref(42, 46, 58),
                 text: rgb(245, 247, 250),
-                muted: rgb(138, 146, 162),
-                dim: rgb(90, 98, 112),
+                muted: rgb(146, 154, 170),
+                dim: rgb(96, 104, 120),
                 accent: rgb(249, 115, 22),
                 green: rgb(52, 211, 153),
                 amber: rgb(251, 191, 36),
                 red: rgb(248, 113, 113),
                 blue: rgb(96, 165, 250),
-                track: rgb(34, 37, 46),
-                bar_fill: rgb(232, 236, 242),
+                track: rgb(32, 35, 44),
+                bar_fill: rgb(236, 240, 246),
             },
             "glass" => Self {
-                bg: rgb(21, 23, 29),
-                bg_ref: colorref(21, 23, 29),
-                card: rgb(27, 30, 38),
-                surface: rgb(35, 39, 50),
-                surface_hover: rgb(46, 51, 65),
-                border: rgb(48, 53, 68),
-                border_ref: colorref(54, 60, 76),
-                text: rgb(243, 245, 248),
-                muted: rgb(146, 154, 169),
-                dim: rgb(100, 109, 126),
+                bg: rgb(22, 24, 31),
+                bg_ref: colorref(22, 24, 31),
+                card: rgb(28, 31, 40),
+                surface: rgb(37, 41, 53),
+                surface_hover: rgb(49, 54, 69),
+                border: rgb(52, 58, 74),
+                border_subtle: rgb(40, 45, 58),
+                border_ref: colorref(58, 64, 82),
+                text: rgb(244, 246, 250),
+                muted: rgb(152, 160, 176),
+                dim: rgb(106, 115, 132),
                 accent: rgb(249, 115, 22),
                 green: rgb(52, 211, 153),
                 amber: rgb(251, 191, 36),
                 red: rgb(248, 113, 113),
                 blue: rgb(96, 165, 250),
-                track: rgb(44, 48, 60),
-                bar_fill: rgb(232, 236, 242),
+                track: rgb(44, 49, 62),
+                bar_fill: rgb(236, 240, 246),
             },
             _ => Self {
-                // charcoal (default)
-                bg: rgb(19, 20, 24),
-                bg_ref: colorref(19, 20, 24),
-                card: rgb(24, 26, 32),
-                surface: rgb(31, 34, 42),
-                surface_hover: rgb(42, 46, 57),
-                border: rgb(40, 44, 54),
-                border_ref: colorref(44, 48, 60),
-                text: rgb(241, 243, 245),
-                muted: rgb(139, 147, 163),
-                dim: rgb(93, 101, 117),
+                // charcoal (AgentMeter default)
+                bg: rgb(18, 19, 24),
+                bg_ref: colorref(18, 19, 24),
+                card: rgb(24, 26, 33),
+                surface: rgb(32, 35, 44),
+                surface_hover: rgb(44, 48, 60),
+                border: rgb(44, 48, 60),
+                border_subtle: rgb(33, 36, 45),
+                border_ref: colorref(48, 52, 66),
+                text: rgb(242, 244, 248),
+                muted: rgb(146, 154, 170),
+                dim: rgb(98, 106, 122),
                 accent: rgb(249, 115, 22),
                 green: rgb(52, 211, 153),
                 amber: rgb(251, 191, 36),
                 red: rgb(248, 113, 113),
                 blue: rgb(96, 165, 250),
-                track: rgb(40, 44, 54),
-                bar_fill: rgb(230, 234, 240),
+                track: rgb(38, 42, 52),
+                bar_fill: rgb(234, 238, 244),
             },
         }
     }
@@ -197,8 +226,14 @@ pub fn init_gdiplus() {
         }
 
         let mut family: *mut GpFontFamily = ptr::null_mut();
-        let fam_name = to_wide("Segoe UI");
-        GdipCreateFontFamilyFromName(fam_name.as_ptr(), ptr::null_mut(), &mut family);
+        // Prefer Segoe UI Variable Text on Windows 11, fallback to Segoe UI
+        let fam_var = to_wide("Segoe UI Variable Text");
+        if GdipCreateFontFamilyFromName(fam_var.as_ptr(), ptr::null_mut(), &mut family) != 0
+            || family.is_null()
+        {
+            let fam_std = to_wide("Segoe UI");
+            GdipCreateFontFamilyFromName(fam_std.as_ptr(), ptr::null_mut(), &mut family);
+        }
 
         GdiState {
             token,
@@ -231,7 +266,6 @@ unsafe fn load_png_from_bytes(bytes: &[u8]) -> Option<*mut GpBitmap> {
     }
     let mut bmp: *mut GpBitmap = ptr::null_mut();
     let status = GdipCreateBitmapFromStream(stream as _, &mut bmp);
-    // Release IStream via COM vtable index 2 (Release)
     let vtbl = *(stream as *const *const extern "system" fn(*mut c_void) -> u32);
     let release = *vtbl.add(2);
     release(stream);
@@ -291,15 +325,37 @@ impl Canvas {
         if GdipCreateFromHDC(hdc, &mut g) != 0 || g.is_null() {
             return None;
         }
-        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        GdipSetSmoothingMode(g, SmoothingModeHighQuality);
+        GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
+        GdipSetCompositingQuality(g, CompositingQualityHighQuality);
         GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit);
         GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
         Some(Self { g })
     }
 
+    pub fn set_scale(&self, scale: f32) {
+        if (scale - 1.0).abs() > 0.01 {
+            unsafe {
+                GdipScaleWorldTransform(self.g, scale, scale, MatrixOrderPrepend);
+            }
+        }
+    }
+
     pub fn clear(&self, color: u32) {
         unsafe {
             GdipGraphicsClear(self.g, color);
+        }
+    }
+
+    unsafe fn make_round_pen(color: u32, width: f32) -> *mut GpPen {
+        let mut pen: *mut GpPen = ptr::null_mut();
+        if GdipCreatePen1(color, width, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+            GdipSetPenStartCap(pen, LineCapRound);
+            GdipSetPenEndCap(pen, LineCapRound);
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            pen
+        } else {
+            ptr::null_mut()
         }
     }
 
@@ -355,8 +411,8 @@ impl Canvas {
         }
         unsafe {
             let path = Self::rounded_path(x, y, w, h, r);
-            let mut pen: *mut GpPen = ptr::null_mut();
-            if GdipCreatePen1(color, width, UnitPixel, &mut pen) == 0 {
+            let pen = Self::make_round_pen(color, width);
+            if !pen.is_null() {
                 GdipDrawPath(self.g, pen, path);
                 GdipDeletePen(pen);
             }
@@ -366,10 +422,38 @@ impl Canvas {
 
     pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: u32, width: f32) {
         unsafe {
-            let mut pen: *mut GpPen = ptr::null_mut();
-            if GdipCreatePen1(color, width, UnitPixel, &mut pen) == 0 {
+            let pen = Self::make_round_pen(color, width);
+            if !pen.is_null() {
                 GdipDrawLine(self.g, pen, x1, y1, x2, y2);
                 GdipDeletePen(pen);
+            }
+        }
+    }
+
+    pub fn draw_polyline(&self, pts: &[(f32, f32)], color: u32, width: f32) {
+        if pts.len() < 2 {
+            return;
+        }
+        unsafe {
+            let pen = Self::make_round_pen(color, width);
+            if !pen.is_null() {
+                let gpts: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x, Y: y }).collect();
+                GdipDrawLines(self.g, pen, gpts.as_ptr(), gpts.len() as i32);
+                GdipDeletePen(pen);
+            }
+        }
+    }
+
+    pub fn fill_polygon(&self, pts: &[(f32, f32)], color: u32) {
+        if pts.len() < 3 {
+            return;
+        }
+        unsafe {
+            let mut brush: *mut GpBrush = ptr::null_mut();
+            if GdipCreateSolidFill(color, &mut brush as *mut _ as *mut _) == 0 {
+                let gpts: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x, Y: y }).collect();
+                GdipFillPolygon(self.g, brush, gpts.as_ptr(), gpts.len() as i32, FillModeAlternate);
+                GdipDeleteBrush(brush);
             }
         }
     }
@@ -391,13 +475,229 @@ impl Canvas {
         }
     }
 
-    pub fn draw_icon(&self, name: &str, x: i32, y: i32, size: i32) {
+    pub fn stroke_circle(&self, cx: f32, cy: f32, radius: f32, color: u32, width: f32) {
+        unsafe {
+            let pen = Self::make_round_pen(color, width);
+            if !pen.is_null() {
+                GdipDrawEllipse(
+                    self.g,
+                    pen,
+                    cx - radius,
+                    cy - radius,
+                    radius * 2.0,
+                    radius * 2.0,
+                );
+                GdipDeletePen(pen);
+            }
+        }
+    }
+
+    pub fn draw_arc(
+        &self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        start_deg: f32,
+        sweep_deg: f32,
+        color: u32,
+        width: f32,
+    ) {
+        unsafe {
+            let pen = Self::make_round_pen(color, width);
+            if !pen.is_null() {
+                GdipDrawArc(
+                    self.g,
+                    pen,
+                    cx - radius,
+                    cy - radius,
+                    radius * 2.0,
+                    radius * 2.0,
+                    start_deg,
+                    sweep_deg,
+                );
+                GdipDeletePen(pen);
+            }
+        }
+    }
+
+    pub fn draw_icon(&self, name: &str, x: f32, y: f32, size: f32) {
         let img = icon_bitmap(name);
         if !img.is_null() {
             unsafe {
-                GdipDrawImageRectI(self.g, img, x, y, size, size);
+                GdipDrawImageRect(self.g, img, x, y, size, size);
             }
         }
+    }
+
+    // ==================== CRISP VECTOR UI ICONS ====================
+
+    /// Circular refresh arrow (Lucide-style, 13px visual size)
+    pub fn draw_icon_refresh(&self, cx: f32, cy: f32, color: u32) {
+        let r = 5.2;
+        self.draw_arc(cx, cy, r, -55.0, 295.0, color, 1.45);
+        // Arrowhead at top-right of arc
+        self.draw_polyline(
+            &[
+                (cx + 2.4, cy - 5.9),
+                (cx + 5.6, cy - 5.2),
+                (cx + 4.9, cy - 2.0),
+            ],
+            color,
+            1.45,
+        );
+    }
+
+    /// Crisp thumbtack / pin vector (angled 45°, filled head when pinned)
+    pub fn draw_icon_pin(&self, cx: f32, cy: f32, pinned: bool, color: u32) {
+        if pinned {
+            // Solid tilted pin silhouette
+            self.fill_polygon(
+                &[
+                    (cx + 0.5, cy - 5.8),
+                    (cx + 5.8, cy - 0.5),
+                    (cx + 4.2, cy + 1.0),
+                    (cx + 2.8, cy + 0.3),
+                    (cx + 0.2, cy + 2.9),
+                    (cx + 0.9, cy + 4.2),
+                    (cx - 0.4, cy + 5.2),
+                    (cx - 5.2, cy + 0.4),
+                    (cx - 4.2, cy - 0.9),
+                    (cx - 2.9, cy - 0.2),
+                    (cx - 0.3, cy - 2.8),
+                    (cx - 1.0, cy - 4.2),
+                ],
+                color,
+            );
+            self.draw_line(cx - 2.4, cy + 2.4, cx - 5.5, cy + 5.5, color, 1.55);
+        } else {
+            // Clean minimal outline pin (vertical thumbtack, super legible at 14px)
+            self.draw_line(cx - 3.2, cy - 5.2, cx + 3.2, cy - 5.2, color, 1.45);
+            self.draw_polyline(
+                &[
+                    (cx - 2.2, cy - 5.2),
+                    (cx - 2.2, cy - 1.0),
+                    (cx - 4.4, cy + 1.4),
+                    (cx + 4.4, cy + 1.4),
+                    (cx + 2.2, cy - 1.0),
+                    (cx + 2.2, cy - 5.2),
+                ],
+                color,
+                1.35,
+            );
+            self.draw_line(cx, cy + 1.4, cx, cy + 5.6, color, 1.45);
+        }
+    }
+
+    /// Compact / Detailed view icon (3 crisp rounded bars)
+    pub fn draw_icon_compact(&self, cx: f32, cy: f32, compact: bool, color: u32) {
+        if compact {
+            // 3 dense thin lines
+            for dy in [-3.8_f32, 0.0, 3.8] {
+                self.draw_line(cx - 5.2, cy + dy, cx + 5.2, cy + dy, color, 1.45);
+            }
+        } else {
+            // 2 spaced card-like bars (detailed view)
+            self.stroke_round_rect(cx - 5.4, cy - 4.8, 10.8, 3.6, 1.2, color, 1.3);
+            self.stroke_round_rect(cx - 5.4, cy + 1.2, 10.8, 3.6, 1.2, color, 1.3);
+        }
+    }
+
+    /// Crisp minimal settings sliders icon (2 horizontal rails with knobs — razor sharp at 14px!)
+    pub fn draw_icon_settings(&self, cx: f32, cy: f32, color: u32) {
+        // Top rail with right knob
+        self.draw_line(cx - 5.6, cy - 3.0, cx + 0.2, cy - 3.0, color, 1.4);
+        self.draw_line(cx + 4.2, cy - 3.0, cx + 5.6, cy - 3.0, color, 1.4);
+        self.stroke_circle(cx + 2.2, cy - 3.0, 2.0, color, 1.35);
+
+        // Bottom rail with left knob
+        self.draw_line(cx - 5.6, cy + 3.0, cx - 4.2, cy + 3.0, color, 1.4);
+        self.draw_line(cx - 0.2, cy + 3.0, cx + 5.6, cy + 3.0, color, 1.4);
+        self.stroke_circle(cx - 2.2, cy + 3.0, 2.0, color, 1.35);
+    }
+
+    /// Crisp chevron (down or up)
+    pub fn draw_icon_chevron(&self, cx: f32, cy: f32, up: bool, color: u32) {
+        if up {
+            self.draw_polyline(
+                &[(cx - 3.4, cy + 1.6), (cx, cy - 1.8), (cx + 3.4, cy + 1.6)],
+                color,
+                1.45,
+            );
+        } else {
+            self.draw_polyline(
+                &[(cx - 3.4, cy - 1.6), (cx, cy + 1.8), (cx + 3.4, cy - 1.6)],
+                color,
+                1.45,
+            );
+        }
+    }
+
+    /// Crisp small warning triangle with dot/line
+    pub fn draw_icon_warning(&self, cx: f32, cy: f32, color: u32) {
+        self.draw_polyline(
+            &[
+                (cx, cy - 4.4),
+                (cx + 4.8, cy + 3.8),
+                (cx - 4.8, cy + 3.8),
+                (cx, cy - 4.4),
+            ],
+            color,
+            1.25,
+        );
+        self.draw_line(cx, cy - 1.4, cx, cy + 0.8, color, 1.25);
+        self.fill_circle(cx, cy + 2.4, 0.75, color);
+    }
+
+    /// Crisp close X vector
+    pub fn draw_icon_close(&self, cx: f32, cy: f32, color: u32) {
+        self.draw_line(cx - 4.2, cy - 4.2, cx + 4.2, cy + 4.2, color, 1.55);
+        self.draw_line(cx + 4.2, cy - 4.2, cx - 4.2, cy + 4.2, color, 1.55);
+    }
+
+    /// Crisp up/down arrow for reorder buttons
+    pub fn draw_icon_arrow(&self, cx: f32, cy: f32, up: bool, color: u32) {
+        self.draw_line(cx, cy - 4.2, cx, cy + 4.2, color, 1.35);
+        if up {
+            self.draw_polyline(
+                &[(cx - 3.0, cy - 1.2), (cx, cy - 4.2), (cx + 3.0, cy - 1.2)],
+                color,
+                1.35,
+            );
+        } else {
+            self.draw_polyline(
+                &[(cx - 3.0, cy + 1.2), (cx, cy + 4.2), (cx + 3.0, cy + 1.2)],
+                color,
+                1.35,
+            );
+        }
+    }
+
+    /// Crisp copy icon (two overlapping rounded squares)
+    pub fn draw_icon_copy(&self, cx: f32, cy: f32, color: u32) {
+        self.stroke_round_rect(cx - 1.5, cy - 4.5, 6.2, 7.0, 1.2, color, 1.2);
+        self.draw_polyline(
+            &[
+                (cx - 1.5, cy + 2.5),
+                (cx - 4.5, cy + 2.5),
+                (cx - 4.5, cy - 2.0),
+                (cx - 1.5, cy - 2.0),
+            ],
+            color,
+            1.2,
+        );
+    }
+
+    /// Crisp checkmark vector
+    pub fn draw_icon_check(&self, cx: f32, cy: f32, color: u32) {
+        self.draw_polyline(
+            &[
+                (cx - 4.2, cy + 0.2),
+                (cx - 1.2, cy + 3.2),
+                (cx + 4.6, cy - 3.2),
+            ],
+            color,
+            1.55,
+        );
     }
 
     pub fn draw_text(
@@ -519,14 +819,15 @@ impl Canvas {
     ) {
         let r = h / 2.0;
         self.fill_round_rect(x, y, w, h, r, track_color);
-        let fw = (w * fill_fraction.clamp(0.0, 1.0)).max(if fill_fraction > 0.005 { h } else { 0.0 });
+        let fw = (w * fill_fraction.clamp(0.0, 1.0))
+            .max(if fill_fraction > 0.005 { h } else { 0.0 });
         if fw > 0.0 {
             self.fill_round_rect(x, y, fw, h, r, fill_color);
         }
         if let Some(pf) = pace_fraction {
-            let px = x + w * pf.clamp(0.02, 0.98);
-            self.draw_line(px, y - 2.0, px, y + h + 2.0, rgb(14, 16, 22), 3.0);
-            self.draw_line(px, y - 1.5, px, y + h + 1.5, rgb(255, 255, 255), 1.4);
+            let px = x + w * pf.clamp(0.03, 0.97);
+            self.draw_line(px, y - 2.0, px, y + h + 2.0, argb(230, 14, 16, 22), 3.4);
+            self.draw_line(px, y - 1.5, px, y + h + 1.5, argb(235, 255, 255, 255), 1.4);
         }
     }
 
@@ -557,7 +858,7 @@ impl Canvas {
 
         let bar_area_h = h - 16.0;
         let slot_w = w / count as f32;
-        let bar_w = (slot_w - 8.0).clamp(8.0, 22.0);
+        let bar_w = (slot_w - 10.0).clamp(8.0, 22.0);
 
         for (i, day) in stats.last_7_days.iter().enumerate() {
             let val = if stats.is_token_based {
@@ -572,11 +873,11 @@ impl Canvas {
             let col = if i + 1 == count {
                 th.accent
             } else if val > 0.0 {
-                rgb(110, 118, 134)
+                rgb(104, 114, 132)
             } else {
                 th.track
             };
-            self.fill_round_rect(bx, by, bar_w, bh, 2.5, col);
+            self.fill_round_rect(bx, by, bar_w, bh, 3.0, col);
             let lbl = i18n::format_short_day(day.date_local);
             self.draw_text(
                 lbl,
@@ -592,13 +893,22 @@ impl Canvas {
         }
     }
 
-    pub fn draw_toggle(&self, x: f32, y: f32, checked: bool, th: &ThemeColors) {
-        let w = 36.0;
-        let h = 20.0;
-        let bg = if checked { th.accent } else { rgb(52, 56, 68) };
-        self.fill_round_rect(x, y, w, h, 10.0, bg);
-        let cx = if checked { x + w - 10.0 } else { x + 10.0 };
-        self.fill_circle(cx, y + h / 2.0, 7.0, rgb(255, 255, 255));
+    pub fn draw_toggle(&self, x: f32, y: f32, checked: bool, hover: bool, th: &ThemeColors) {
+        let w = 38.0;
+        let h = 21.0;
+        let bg = if checked {
+            th.accent
+        } else if hover {
+            rgb(64, 70, 86)
+        } else {
+            rgb(50, 55, 68)
+        };
+        self.fill_round_rect(x, y, w, h, h / 2.0, bg);
+        if !checked {
+            self.stroke_round_rect(x, y, w, h, h / 2.0, th.border, 1.0);
+        }
+        let cx = if checked { x + w - 10.5 } else { x + 10.5 };
+        self.fill_circle(cx, y + h / 2.0, 7.2, rgb(255, 255, 255));
     }
 }
 
@@ -615,7 +925,6 @@ pub fn create_tray_icon(results: &[ProviderUsage], settings: &AppSettings) -> HI
     unsafe {
         let size = 32i32;
         let mut bmp: *mut GpBitmap = ptr::null_mut();
-        // PixelFormat32bppARGB = 0x0026200A
         if GdipCreateBitmapFromScan0(size, size, 0, 0x0026200A, ptr::null_mut(), &mut bmp) != 0
             || bmp.is_null()
         {
@@ -623,7 +932,8 @@ pub fn create_tray_icon(results: &[ProviderUsage], settings: &AppSettings) -> HI
         }
         let mut g: *mut GpGraphics = ptr::null_mut();
         if GdipGetImageGraphicsContext(bmp as *mut GpImage, &mut g) == 0 && !g.is_null() {
-            GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+            GdipSetSmoothingMode(g, SmoothingModeHighQuality);
+            GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
             GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit);
             let c = Canvas { g };
             c.clear(0);
@@ -651,9 +961,8 @@ pub fn create_tray_icon(results: &[ProviderUsage], settings: &AppSettings) -> HI
                 None => th.muted,
             };
 
-            // Obsidian squircle base
-            c.fill_round_rect(1.0, 1.0, 30.0, 30.0, 7.0, rgb(20, 22, 28));
-            c.stroke_round_rect(1.5, 1.5, 29.0, 29.0, 6.5, status_col, 1.6);
+            c.fill_round_rect(1.0, 1.0, 30.0, 30.0, 7.5, rgb(18, 20, 26));
+            c.stroke_round_rect(1.5, 1.5, 29.0, 29.0, 7.0, status_col, 1.7);
 
             match settings.tray_icon_mode.as_str() {
                 "dual" => {
@@ -662,36 +971,50 @@ pub fn create_tray_icon(results: &[ProviderUsage], settings: &AppSettings) -> HI
                         .filter_map(|p| p.most_critical_remaining())
                         .take(2)
                         .collect();
-                    let b0 = bars.first().copied().unwrap_or(100.0);
-                    let b1 = bars.get(1).copied().unwrap_or(b0);
-                    let h0 = ((b0 / 100.0) * 18.0).clamp(3.0, 18.0) as f32;
-                    let h1 = ((b1 / 100.0) * 18.0).clamp(3.0, 18.0) as f32;
+                    let rem0 = bars.first().copied().unwrap_or(100.0);
+                    let rem1 = bars.get(1).copied().unwrap_or(rem0);
+                    let show_used = settings.show_used_instead_of_remaining;
+                    let pct0 = if show_used { 100.0 - rem0 } else { rem0 }.clamp(0.0, 100.0);
+                    let pct1 = if show_used { 100.0 - rem1 } else { rem1 }.clamp(0.0, 100.0);
+                    let h0 = if pct0 <= 0.5 {
+                        0.0
+                    } else {
+                        ((pct0 / 100.0) * 18.0).clamp(2.5, 18.0) as f32
+                    };
+                    let h1 = if pct1 <= 0.5 {
+                        0.0
+                    } else {
+                        ((pct1 / 100.0) * 18.0).clamp(2.5, 18.0) as f32
+                    };
                     c.fill_round_rect(7.0, 7.0, 7.0, 18.0, 2.0, rgb(42, 46, 58));
-                    c.fill_round_rect(
-                        7.0,
-                        25.0 - h0,
-                        7.0,
-                        h0,
-                        2.0,
-                        bar_color_for_remaining(b0, &th),
-                    );
+                    if h0 > 0.0 {
+                        c.fill_round_rect(
+                            7.0,
+                            25.0 - h0,
+                            7.0,
+                            h0,
+                            2.0,
+                            bar_color_for_remaining(rem0, &th),
+                        );
+                    }
                     c.fill_round_rect(18.0, 7.0, 7.0, 18.0, 2.0, rgb(42, 46, 58));
-                    c.fill_round_rect(
-                        18.0,
-                        25.0 - h1,
-                        7.0,
-                        h1,
-                        2.0,
-                        bar_color_for_remaining(b1, &th),
-                    );
+                    if h1 > 0.0 {
+                        c.fill_round_rect(
+                            18.0,
+                            25.0 - h1,
+                            7.0,
+                            h1,
+                            2.0,
+                            bar_color_for_remaining(rem1, &th),
+                        );
+                    }
                 }
                 "dot" => {
-                    c.draw_icon("app", 3, 3, 26);
+                    c.draw_icon("app", 3.0, 3.0, 26.0);
                     c.fill_circle(25.0, 25.0, 5.5, rgb(18, 20, 26));
                     c.fill_circle(25.0, 25.0, 4.0, status_col);
                 }
                 _ => {
-                    // lowest or claude: crisp percentage inside obsidian tile
                     let txt = match active_rem {
                         Some(r) => {
                             let val = if settings.show_used_instead_of_remaining {
@@ -699,28 +1022,24 @@ pub fn create_tray_icon(results: &[ProviderUsage], settings: &AppSettings) -> HI
                             } else {
                                 r.round() as i32
                             };
-                            if val >= 100 {
-                                "99".to_string()
-                            } else {
-                                format!("{}", val.clamp(0, 99))
-                            }
+                            format!("{}", val.clamp(0, 100))
                         }
                         None => "--".to_string(),
                     };
+                    let fsize = if txt.len() >= 3 { 11.0 } else { 13.5 };
                     c.draw_text(
                         &txt,
                         0.0,
                         1.0,
                         32.0,
                         30.0,
-                        13.5,
+                        fsize,
                         true,
                         rgb(245, 247, 250),
                         Align::Center,
                     );
                 }
             }
-            // Canvas drop releases GpGraphics
         }
 
         let mut hicon: HICON = ptr::null_mut();
@@ -779,6 +1098,71 @@ pub fn is_valid_hwnd(hwnd: HWND) -> bool {
     !hwnd.is_null() && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd) != 0 }
 }
 
+#[allow(dead_code)]
 pub fn bool_to_win(b: bool) -> BOOL {
     if b { 1 } else { 0 }
+}
+
+/// Renders a GDI+ canvas offscreen at `scale` into a 32-bit BGRA BMP file.
+#[allow(dead_code)]
+pub fn render_canvas_to_bmp<F: FnOnce(&Canvas)>(
+    logical_w: f32,
+    logical_h: f32,
+    scale: f32,
+    path: &str,
+    draw: F,
+) {
+    let pw = (logical_w * scale).round() as i32;
+    let ph = (logical_h * scale).round() as i32;
+    let stride = pw * 4;
+    let mut pixels = vec![0u8; (stride * ph) as usize];
+    unsafe {
+        let mut bmp: *mut GpBitmap = ptr::null_mut();
+        if GdipCreateBitmapFromScan0(
+            pw,
+            ph,
+            stride,
+            0x0026200A, // PixelFormat32bppARGB
+            pixels.as_mut_ptr(),
+            &mut bmp,
+        ) != 0
+            || bmp.is_null()
+        {
+            return;
+        }
+        let mut g: *mut GpGraphics = ptr::null_mut();
+        if GdipGetImageGraphicsContext(bmp as *mut GpImage, &mut g) == 0 && !g.is_null() {
+            GdipSetSmoothingMode(g, SmoothingModeHighQuality);
+            GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
+            GdipSetCompositingQuality(g, CompositingQualityHighQuality);
+            GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit);
+            GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+            let c = Canvas { g };
+            c.set_scale(scale);
+            draw(&c);
+        }
+        GdipDisposeImage(bmp as *mut GpImage);
+    }
+
+    // Write top-down 32-bit BMP (height = -ph)
+    let img_bytes = pixels.len() as u32;
+    let file_size = 54 + img_bytes;
+    let mut out = Vec::with_capacity(file_size as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&pw.to_le_bytes());
+    out.extend_from_slice(&(-ph).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&img_bytes.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&pixels);
+    let _ = std::fs::write(path, out);
 }

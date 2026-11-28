@@ -97,15 +97,20 @@ fn build_tray_tooltip(results: &[ProviderUsage], settings: &AppSettings) -> Stri
     if results.is_empty() {
         return "AI Usage Tray".to_string();
     }
+    let unit = if settings.show_used_instead_of_remaining {
+        i18n::pick("used", "kull.")
+    } else {
+        i18n::pick("left", "kaldı")
+    };
     let mut parts = Vec::new();
     for p in results {
-        if let Some(b) = p.primary_bucket() {
+        if let Some(rem) = p.most_critical_remaining() {
             let pct = if settings.show_used_instead_of_remaining {
-                b.utilization_pct
+                (100.0 - rem).clamp(0.0, 100.0)
             } else {
-                b.remaining_pct()
+                rem
             };
-            parts.push(format!("{}: {:.0}%", p.provider_name, pct));
+            parts.push(format!("{}: {:.0}% {}", p.provider_name, pct, unit));
         }
     }
     if parts.is_empty() {

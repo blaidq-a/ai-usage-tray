@@ -1,6 +1,6 @@
 use crate::gfx::{
-    apply_win11_rounded_corners, bar_color_for_remaining, copy_to_clipboard, is_valid_hwnd,
-    status_color, to_wide, Align, Canvas, ThemeColors,
+    apply_win11_rounded_corners, bar_color_for_remaining, copy_to_clipboard, dpi_scale,
+    is_valid_hwnd, status_color, to_wide, with_alpha, Align, Canvas, ThemeColors,
 };
 use crate::i18n;
 use crate::models::{AppSettings, LocalUsageStats, ProviderUsage};
@@ -15,16 +15,20 @@ use windows_sys::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, GetWindowRect, IsWindowVisible,
-    LoadCursorW, MoveWindow, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, KillTimer, CS_HREDRAW, CS_VREDRAW, HTCAPTION,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, SWP_NOACTIVATE, SW_HIDE, SW_SHOW,
-    WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos,
+    GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
+    RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 pub const WM_APP_ACTION: u32 = 0x8000 + 20;
 pub const ACT_REFRESH: usize = 1;
@@ -35,10 +39,10 @@ pub const ACT_TOGGLE_AG_GEMINI: usize = 5;
 pub const ACT_TOGGLE_AG_CLAUDE: usize = 6;
 pub const ACT_QUIT: usize = 7;
 
-const FLYOUT_W: i32 = 340;
-const MAX_FLYOUT_H: i32 = 620;
-const HEADER_H: i32 = 44;
-const FOOTER_H: i32 = 36;
+const FLYOUT_W: f32 = 356.0;
+const MAX_FLYOUT_H: f32 = 640.0;
+const HEADER_H: f32 = 46.0;
+const FOOTER_H: f32 = 40.0;
 const TIMER_SHIMMER: usize = 201;
 const TIMER_COPIED: usize = 202;
 
@@ -76,8 +80,8 @@ struct FlyoutState {
     is_refreshing: bool,
     shimmer_phase: f32,
     copied_provider: Option<String>,
-    scroll_y: i32,
-    content_h: i32,
+    scroll_y: f32,
+    content_h: f32,
     hover_idx: Option<usize>,
     hitboxes: Vec<HitBox>,
     last_updated_utc: Option<chrono::DateTime<Utc>>,
@@ -97,8 +101,8 @@ fn state() -> &'static Mutex<FlyoutState> {
             is_refreshing: false,
             shimmer_phase: 0.0,
             copied_provider: None,
-            scroll_y: 0,
-            content_h: 200,
+            scroll_y: 0.0,
+            content_h: 220.0,
             hover_idx: None,
             hitboxes: Vec::new(),
             last_updated_utc: None,
@@ -134,10 +138,10 @@ pub fn init_flyout(main_hwnd: HWND, settings: &AppSettings) {
             class_name.as_ptr(),
             to_wide("AI Usage").as_ptr(),
             WS_POPUP,
-            -2000,
-            -2000,
-            FLYOUT_W,
-            240,
+            -3000,
+            -3000,
+            FLYOUT_W as i32,
+            260,
             ptr::null_mut(),
             ptr::null_mut(),
             hinst,
@@ -172,7 +176,7 @@ pub fn update_data(settings: &AppSettings, results: &[ProviderUsage], is_refresh
     if is_valid_hwnd(hwnd) {
         unsafe {
             if is_refreshing {
-                SetTimer(hwnd, TIMER_SHIMMER, 35, None);
+                SetTimer(hwnd, TIMER_SHIMMER, 32, None);
             } else {
                 KillTimer(hwnd, TIMER_SHIMMER);
             }
@@ -210,35 +214,36 @@ pub fn show_flyout_at_cursor(hwnd: HWND) {
     }
 }
 
-fn measure_content_height(st: &FlyoutState) -> i32 {
+fn measure_content_height(st: &FlyoutState) -> f32 {
     if st.results.is_empty() {
-        return 110;
+        return 112.0;
     }
-    let mut y = 8;
+    let mut y = 10.0;
     for (idx, p) in st.results.iter().enumerate() {
         if idx > 0 {
-            y += 10; // divider + gap
+            y += 14.0;
         }
-        y += 30; // provider header row
+        y += 32.0; // provider header
 
         if p.buckets.is_empty() {
-            y += 26;
+            y += 28.0;
         } else {
             let mut last_group = String::new();
             for b in &p.buckets {
                 if !b.group_key.is_empty() && b.group_key != last_group {
                     last_group = b.group_key.clone();
-                    y += 22;
+                    y += 24.0;
                 }
-                y += 24; // bar row
+                y += 25.0; // progress bar row
                 if !st.settings.compact_mode {
                     let has_reset = b.resets_at_utc.is_some();
-                    let has_warn = st.settings.show_pace_warnings && b.format_pace_warning().is_some();
+                    let has_warn =
+                        st.settings.show_pace_warnings && b.format_pace_warning().is_some();
                     if has_reset || b.detail_text.is_some() {
-                        y += 16;
+                        y += 16.0;
                     }
                     if has_warn {
-                        y += 17;
+                        y += 18.0;
                     }
                 }
             }
@@ -246,91 +251,182 @@ fn measure_content_height(st: &FlyoutState) -> i32 {
 
         if let Some(err) = &p.error_message {
             if !err.is_empty() {
-                y += 20;
+                y += 22.0;
             }
         }
         if let Some(extra) = &p.extra_summary {
             if !extra.is_empty() && !st.settings.compact_mode {
-                y += 18;
+                y += 18.0;
             }
         }
 
         if st.expanded.contains(&p.provider_id) {
-            y += 10;
+            y += 8.0;
             if p.provider_id == "antigravity" {
-                y += 32; // filter chips
+                y += 36.0;
             }
             if let Some(ls) = &p.local_stats {
                 if ls.has_data && st.settings.show_local_stats {
-                    y += 24; // today/week summary
-                    y += 66; // 7-day bar chart
+                    y += 26.0;
+                    y += 68.0;
                     if !ls.top_models.is_empty() {
-                        y += 18;
+                        y += 18.0;
                     }
                 }
             }
-            y += 30; // copy / settings row
+            y += 34.0;
         }
     }
-    y + 10
+    y + 10.0
+}
+
+/// Computes the true safe work area on the monitor containing `pt`, explicitly subtracting any
+/// visible Windows primary or secondary taskbar (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`)
+/// even when `rcWork` reports the full monitor rect (auto-hide, custom taskbar, borderless video).
+unsafe fn safe_work_area_for_point(pt: POINT, scale: f32) -> (RECT, RECT) {
+    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(hmon, &mut mi);
+
+    let mon = mi.rcMonitor;
+    let mut wa = mi.rcWork;
+
+    let mut subtract_taskbar = |tb: HWND| {
+        if tb.is_null() || IsWindowVisible(tb) == 0 {
+            return;
+        }
+        let mut tr: RECT = std::mem::zeroed();
+        if GetWindowRect(tb, &mut tr) == 0 {
+            return;
+        }
+        let tw = tr.right - tr.left;
+        let th = tr.bottom - tr.top;
+        if tw <= 0 || th <= 0 {
+            return;
+        }
+        let cx = (tr.left + tr.right) / 2;
+        let cy = (tr.top + tr.bottom) / 2;
+        // Must belong to this monitor
+        if cx < mon.left || cx > mon.right || cy < mon.top || cy > mon.bottom {
+            return;
+        }
+        let max_bar = (120.0 * scale) as i32;
+        // Bottom taskbar
+        if th <= max_bar && tr.bottom >= mon.bottom - 16 && tr.top > mon.top + 200 {
+            wa.bottom = wa.bottom.min(tr.top);
+        }
+        // Top taskbar
+        else if th <= max_bar && tr.top <= mon.top + 16 && tr.bottom < mon.bottom - 200 {
+            wa.top = wa.top.max(tr.bottom);
+        }
+        // Left taskbar
+        else if tw <= (160.0 * scale) as i32 && tr.left <= mon.left + 16 {
+            wa.left = wa.left.max(tr.right);
+        }
+        // Right taskbar
+        else if tw <= (160.0 * scale) as i32 && tr.right >= mon.right - 16 {
+            wa.right = wa.right.min(tr.left);
+        }
+    };
+
+    let primary_cls = to_wide("Shell_TrayWnd");
+    let primary_tb = FindWindowW(primary_cls.as_ptr(), ptr::null());
+    subtract_taskbar(primary_tb);
+
+    let sec_cls = to_wide("Shell_SecondaryTrayWnd");
+    let mut sec_tb = FindWindowExW(ptr::null_mut(), ptr::null_mut(), sec_cls.as_ptr(), ptr::null());
+    while !sec_tb.is_null() {
+        subtract_taskbar(sec_tb);
+        sec_tb = FindWindowExW(ptr::null_mut(), sec_tb, sec_cls.as_ptr(), ptr::null());
+    }
+
+    // Extra safety net: if cursor was clicked inside the bottom taskbar band and work area
+    // still reached the monitor bottom, reserve taskbar height explicitly.
+    let min_tb = (52.0 * scale) as i32;
+    if pt.y >= mon.bottom - (76.0 * scale) as i32 && wa.bottom > mon.bottom - (32.0 * scale) as i32 {
+        wa.bottom = (mon.bottom - min_tb).min(pt.y - (10.0 * scale) as i32);
+    }
+
+    (wa, mon)
 }
 
 unsafe fn resize_to_fit(hwnd: HWND, reposition_at_cursor: bool) {
-    let (content_h, win_h, pinned) = {
+    let scale = dpi_scale(hwnd);
+    let (win_w_px, win_h_px, pinned) = {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
         let ch = measure_content_height(&st);
         st.content_h = ch;
         let max_body = MAX_FLYOUT_H - HEADER_H - FOOTER_H;
-        let clamped_body = ch.clamp(80, max_body);
+        let clamped_body = ch.clamp(84.0, max_body);
         if ch <= max_body {
-            st.scroll_y = 0;
+            st.scroll_y = 0.0;
         } else {
-            st.scroll_y = st.scroll_y.clamp(0, ch - max_body);
+            st.scroll_y = st.scroll_y.clamp(0.0, ch - max_body);
         }
-        (ch, HEADER_H + clamped_body + FOOTER_H, st.pinned)
+        let logical_h = HEADER_H + clamped_body + FOOTER_H;
+        (
+            (FLYOUT_W * scale).round() as i32,
+            (logical_h * scale).round() as i32,
+            st.pinned,
+        )
     };
-    let _ = content_h;
+
+    let margin = (12.0 * scale).round() as i32;
 
     if reposition_at_cursor && !pinned {
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
-        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(hmon, &mut mi);
-        let wa = mi.rcWork;
+        let (wa, _mon) = safe_work_area_for_point(pt, scale);
 
-        let margin = 12;
-        let mut x = pt.x - FLYOUT_W / 2;
-        let mut y = wa.bottom - win_h - margin;
+        let mut x = pt.x - win_w_px / 2;
+        let mut y = wa.bottom - win_h_px - margin;
 
-        // If cursor is near top taskbar, anchor below top
-        if pt.y < wa.top + 80 {
+        // If taskbar is at the top and cursor clicked up there, anchor just below top work area
+        if pt.y < wa.top + (64.0 * scale) as i32 {
             y = wa.top + margin;
         }
 
-        x = x.clamp(wa.left + margin, (wa.right - FLYOUT_W - margin).max(wa.left + margin));
-        y = y.clamp(wa.top + margin, (wa.bottom - win_h - margin).max(wa.top + margin));
+        let max_x = (wa.right - win_w_px - margin).max(wa.left + margin);
+        let max_y = (wa.bottom - win_h_px - margin).max(wa.top + margin);
+        x = x.clamp(wa.left + margin, max_x);
+        y = y.clamp(wa.top + margin, max_y);
 
-        SetWindowPos(hwnd, HWND_TOPMOST, x, y, FLYOUT_W, win_h, SWP_NOACTIVATE);
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, win_w_px, win_h_px, SWP_NOACTIVATE);
     } else {
         let mut rc: RECT = std::mem::zeroed();
         GetWindowRect(hwnd, &mut rc);
-        let old_bottom = rc.bottom;
-        let new_top = if pinned {
-            rc.top
-        } else {
-            (old_bottom - win_h).max(12)
+        let center_pt = POINT {
+            x: (rc.left + rc.right) / 2,
+            y: (rc.top + rc.bottom) / 2,
         };
-        MoveWindow(hwnd, rc.left, new_top, FLYOUT_W, win_h, 1);
+        let (wa, _mon) = safe_work_area_for_point(center_pt, scale);
+        let max_y = (wa.bottom - win_h_px - margin).max(wa.top + margin);
+        let new_top = if pinned {
+            rc.top.clamp(wa.top + margin, max_y)
+        } else {
+            (rc.bottom - win_h_px).clamp(wa.top + margin, max_y)
+        };
+        let max_x = (wa.right - win_w_px - margin).max(wa.left + margin);
+        let new_left = rc.left.clamp(wa.left + margin, max_x);
+        MoveWindow(hwnd, new_left, new_top, win_w_px, win_h_px, 1);
     }
 }
 
 fn build_copy_summary(p: &ProviderUsage, settings: &AppSettings) -> String {
     let mut lines = Vec::new();
     let title = match &p.plan_tag {
-        Some(tag) => format!("{} ({}) — {}", p.provider_name, tag, i18n::status_display(&p.status_code)),
-        None => format!("{} — {}", p.provider_name, i18n::status_display(&p.status_code)),
+        Some(tag) => format!(
+            "{} ({}) — {}",
+            p.provider_name,
+            tag,
+            i18n::status_display(&p.status_code)
+        ),
+        None => format!(
+            "{} — {}",
+            p.provider_name,
+            i18n::status_display(&p.status_code)
+        ),
     };
     lines.push(title);
     for b in &p.buckets {
@@ -395,18 +491,60 @@ fn paint_flyout(hwnd: HWND) {
         let hdc = BeginPaint(hwnd, &mut ps);
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
-        let w = rc.right - rc.left;
-        let h = rc.bottom - rc.top;
-        if w <= 0 || h <= 0 {
+        let pw = rc.right - rc.left;
+        let ph = rc.bottom - rc.top;
+        if pw <= 0 || ph <= 0 {
             EndPaint(hwnd, &ps);
             return;
         }
 
+        let scale = dpi_scale(hwnd);
+        let w = pw as f32 / scale;
+        let h = ph as f32 / scale;
+
         let mem_dc = CreateCompatibleDC(hdc);
-        let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+        let mem_bmp = CreateCompatibleBitmap(hdc, pw, ph);
         let old_bmp = SelectObject(mem_dc, mem_bmp);
 
         if let Some(c) = Canvas::from_hdc(mem_dc) {
+            c.set_scale(scale);
+            draw_flyout_on_canvas(&c, w, h);
+        }
+
+        BitBlt(hdc, 0, 0, pw, ph, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(mem_bmp);
+        DeleteDC(mem_dc);
+        EndPaint(hwnd, &ps);
+    }
+}
+
+pub fn render_demo_flyout(
+    settings: &AppSettings,
+    results: &[ProviderUsage],
+    expanded_id: Option<&str>,
+    path: &str,
+) {
+    let h = {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        st.settings = settings.clone();
+        st.results = results.to_vec();
+        st.expanded.clear();
+        if let Some(id) = expanded_id {
+            st.expanded.insert(id.to_string());
+        }
+        st.scroll_y = 0.0;
+        st.hover_idx = None;
+        st.last_updated_utc = Some(Utc::now());
+        let ch = measure_content_height(&st);
+        HEADER_H + ch.clamp(84.0, MAX_FLYOUT_H - HEADER_H - FOOTER_H) + FOOTER_H
+    };
+    crate::gfx::render_canvas_to_bmp(FLYOUT_W, h, 2.0, path, |c| {
+        draw_flyout_on_canvas(c, FLYOUT_W, h);
+    });
+}
+
+fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
             let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
             let th = ThemeColors::for_mode(&st.settings.theme_mode);
             let mut hits: Vec<HitBox> = Vec::new();
@@ -415,16 +553,16 @@ fn paint_flyout(hwnd: HWND) {
             c.clear(th.bg);
 
             // ---------------- BODY (scrolled area) ----------------
-            let body_top = HEADER_H as f32;
-            let body_bottom = (h - FOOTER_H) as f32;
-            let mut y = body_top + 8.0 - st.scroll_y as f32;
+            let body_top = HEADER_H;
+            let body_bottom = h - FOOTER_H;
+            let mut y = body_top + 10.0 - st.scroll_y;
 
             if st.results.is_empty() {
                 c.draw_text(
                     i18n::pick("Loading usage data...", "Kullanım verileri yükleniyor..."),
                     16.0,
-                    body_top + 28.0,
-                    (w - 32) as f32,
+                    body_top + 30.0,
+                    w - 32.0,
                     30.0,
                     12.5,
                     false,
@@ -439,34 +577,34 @@ fn paint_flyout(hwnd: HWND) {
 
                 for (p_idx, p) in results_clone.iter().enumerate() {
                     if p_idx > 0 {
-                        y += 4.0;
-                        if y >= body_top - 4.0 && y <= body_bottom + 4.0 {
-                            c.draw_line(14.0, y, (w - 14) as f32, y, th.border, 1.0);
-                        }
                         y += 6.0;
+                        if y >= body_top - 4.0 && y <= body_bottom + 4.0 {
+                            c.draw_line(16.0, y, w - 16.0, y, th.border_subtle, 1.0);
+                        }
+                        y += 8.0;
                     }
 
                     // Provider header row (clickable to expand/collapse)
                     let hdr_y = y;
-                    let hdr_h = 28.0;
+                    let hdr_h = 30.0;
                     if hdr_y + hdr_h >= body_top && hdr_y <= body_bottom {
                         let hit_i = hits.len();
                         let is_hov = hover_idx == Some(hit_i);
                         if is_hov {
-                            c.fill_round_rect(8.0, hdr_y, (w - 16) as f32, hdr_h, 6.0, th.surface);
+                            c.fill_round_rect(10.0, hdr_y, w - 20.0, hdr_h, 7.0, th.surface);
                         }
                         hits.push(HitBox {
-                            x: 8.0,
+                            x: 10.0,
                             y: hdr_y,
-                            w: (w - 16) as f32,
+                            w: w - 20.0,
                             h: hdr_h,
                             action: HitAction::ToggleExpand(p.provider_id.clone()),
                         });
 
-                        c.draw_icon(&p.provider_id, 14, (hdr_y + 5.0) as i32, 18);
+                        c.draw_icon(&p.provider_id, 16.0, hdr_y + 5.0, 20.0);
                         c.draw_text(
                             &p.provider_name,
-                            38.0,
+                            43.0,
                             hdr_y,
                             135.0,
                             hdr_h,
@@ -478,14 +616,14 @@ fn paint_flyout(hwnd: HWND) {
 
                         if let Some(tag) = &p.plan_tag {
                             let nw = c.measure_text_width(&p.provider_name, 13.5, true);
-                            let px = 38.0 + nw + 6.0;
-                            let tw = c.measure_text_width(tag, 10.0, true) + 12.0;
-                            c.fill_round_rect(px, hdr_y + 5.0, tw, 18.0, 4.0, th.surface);
-                            c.stroke_round_rect(px, hdr_y + 5.0, tw, 18.0, 4.0, th.border, 1.0);
+                            let px = 43.0 + nw + 7.0;
+                            let tw = c.measure_text_width(tag, 10.0, true) + 14.0;
+                            c.fill_round_rect(px, hdr_y + 6.0, tw, 18.0, 5.0, th.surface);
+                            c.stroke_round_rect(px, hdr_y + 6.0, tw, 18.0, 5.0, th.border, 1.0);
                             c.draw_text(
                                 tag,
                                 px,
-                                hdr_y + 5.0,
+                                hdr_y + 6.0,
                                 tw,
                                 18.0,
                                 10.0,
@@ -495,45 +633,41 @@ fn paint_flyout(hwnd: HWND) {
                             );
                         }
 
-                        // Status dot + label + chevron on right
+                        // Soft tinted status pill + crisp vector chevron
                         let scol = status_color(&p.status_code, &th);
                         let stxt = i18n::status_display(&p.status_code);
-                        let sw = c.measure_text_width(&stxt, 11.0, false);
-                        let chev = if expanded_clone.contains(&p.provider_id) {
-                            "▴"
-                        } else {
-                            "▾"
-                        };
-                        c.draw_text(
-                            chev,
-                            (w - 26) as f32,
-                            hdr_y,
-                            14.0,
-                            hdr_h,
+                        let sw = c.measure_text_width(&stxt, 10.5, true);
+                        let pill_w = sw + 22.0;
+                        let pill_x = w - 34.0 - pill_w;
+                        c.fill_round_rect(
+                            pill_x,
+                            hdr_y + 5.0,
+                            pill_w,
+                            20.0,
                             10.0,
-                            false,
-                            th.dim,
-                            Align::Center,
+                            with_alpha(scol, 26),
                         );
+                        c.fill_circle(pill_x + 9.0, hdr_y + 15.0, 2.8, scol);
                         c.draw_text(
                             &stxt,
-                            (w - 30) as f32 - sw - 4.0,
-                            hdr_y,
+                            pill_x + 14.0,
+                            hdr_y + 5.0,
                             sw + 4.0,
-                            hdr_h,
-                            11.0,
-                            false,
+                            20.0,
+                            10.5,
+                            true,
                             scol,
-                            Align::Right,
+                            Align::Left,
                         );
-                        c.fill_circle(
-                            (w - 30) as f32 - sw - 10.0,
+
+                        c.draw_icon_chevron(
+                            w - 22.0,
                             hdr_y + hdr_h / 2.0,
-                            3.0,
-                            scol,
+                            expanded_clone.contains(&p.provider_id),
+                            if is_hov { th.text } else { th.dim },
                         );
                     }
-                    y += 30.0;
+                    y += 32.0;
 
                     // Buckets
                     if p.buckets.is_empty() {
@@ -544,9 +678,9 @@ fn paint_flyout(hwnd: HWND) {
                                 .unwrap_or(i18n::pick("No quota data", "Kota verisi yok"));
                             c.draw_text(
                                 msg,
-                                16.0,
+                                18.0,
                                 y,
-                                (w - 32) as f32,
+                                w - 36.0,
                                 22.0,
                                 11.0,
                                 false,
@@ -554,36 +688,36 @@ fn paint_flyout(hwnd: HWND) {
                                 Align::Left,
                             );
                         }
-                        y += 26.0;
+                        y += 28.0;
                     } else {
                         let mut last_group = String::new();
                         for b in &p.buckets {
                             if !b.group_key.is_empty() && b.group_key != last_group {
                                 last_group = b.group_key.clone();
-                                if y + 20.0 >= body_top && y <= body_bottom {
+                                if y + 22.0 >= body_top && y <= body_bottom {
                                     let gcol = if b.group_key.to_lowercase().contains("gemini") {
                                         th.blue
                                     } else {
                                         th.accent
                                     };
                                     let glbl = i18n::group_display(&b.group_key);
-                                    c.fill_circle(19.0, y + 10.0, 3.0, gcol);
+                                    c.fill_circle(21.0, y + 11.0, 3.0, gcol);
                                     c.draw_text(
                                         &glbl,
-                                        28.0,
+                                        30.0,
                                         y,
                                         180.0,
-                                        20.0,
+                                        22.0,
                                         11.0,
                                         false,
                                         th.muted,
                                         Align::Left,
                                     );
                                     let gw = c.measure_text_width(&glbl, 11.0, false);
-                                    let lx = (28.0 + gw + 8.0).min((w - 20) as f32);
-                                    c.draw_line(lx, y + 10.0, (w - 14) as f32, y + 10.0, th.border, 1.0);
+                                    let lx = (30.0 + gw + 8.0).min(w - 22.0);
+                                    c.draw_line(lx, y + 11.0, w - 16.0, y + 11.0, th.border_subtle, 1.0);
                                 }
-                                y += 22.0;
+                                y += 24.0;
                             }
 
                             // Bar row
@@ -607,23 +741,23 @@ fn paint_flyout(hwnd: HWND) {
 
                                 c.draw_text(
                                     &b.short_label,
-                                    16.0,
+                                    18.0,
                                     y,
                                     32.0,
-                                    22.0,
+                                    23.0,
                                     11.5,
                                     true,
                                     th.muted,
                                     Align::Left,
                                 );
 
-                                let bar_x = 52.0;
-                                let bar_w = (w - 52 - 96) as f32;
+                                let bar_x = 54.0;
+                                let bar_w = w - 54.0 - 102.0;
                                 c.draw_progress_bar(
                                     bar_x,
                                     y + 8.0,
                                     bar_w,
-                                    6.0,
+                                    7.0,
                                     fill_frac,
                                     bcol,
                                     th.track,
@@ -645,10 +779,10 @@ fn paint_flyout(hwnd: HWND) {
                                 };
                                 c.draw_text(
                                     &pct_str,
-                                    (w - 92) as f32,
+                                    w - 98.0,
                                     y,
-                                    44.0,
-                                    22.0,
+                                    46.0,
+                                    23.0,
                                     12.5,
                                     true,
                                     pct_col,
@@ -656,20 +790,21 @@ fn paint_flyout(hwnd: HWND) {
                                 );
                                 c.draw_text(
                                     unit,
-                                    (w - 46) as f32,
-                                    y + 1.0,
-                                    32.0,
-                                    20.0,
+                                    w - 49.0,
+                                    y + 0.5,
+                                    34.0,
+                                    22.0,
                                     10.5,
                                     false,
                                     th.dim,
                                     Align::Left,
                                 );
                             }
-                            y += 24.0;
+                            y += 25.0;
 
                             if !settings_clone.compact_mode {
-                                let reset_txt = b.format_reset_countdown(settings_clone.show_clock_in_reset);
+                                let reset_txt =
+                                    b.format_reset_countdown(settings_clone.show_clock_in_reset);
                                 let sub = if !reset_txt.is_empty() {
                                     reset_txt
                                 } else {
@@ -679,11 +814,11 @@ fn paint_flyout(hwnd: HWND) {
                                     if y + 16.0 >= body_top && y <= body_bottom {
                                         c.draw_text(
                                             &sub,
-                                            52.0,
+                                            54.0,
                                             y - 2.0,
-                                            (w - 68) as f32,
+                                            w - 72.0,
                                             16.0,
-                                            10.0,
+                                            10.2,
                                             false,
                                             th.dim,
                                             Align::Left,
@@ -693,20 +828,21 @@ fn paint_flyout(hwnd: HWND) {
                                 }
                                 if settings_clone.show_pace_warnings {
                                     if let Some(warn) = b.format_pace_warning() {
-                                        if y + 17.0 >= body_top && y <= body_bottom {
+                                        if y + 18.0 >= body_top && y <= body_bottom {
+                                            c.draw_icon_warning(60.0, y + 6.0, th.amber);
                                             c.draw_text(
-                                                &format!("▲ {}", warn),
-                                                52.0,
+                                                &warn,
+                                                70.0,
                                                 y - 2.0,
-                                                (w - 68) as f32,
-                                                16.0,
-                                                10.0,
+                                                w - 86.0,
+                                                17.0,
+                                                10.2,
                                                 false,
                                                 th.amber,
                                                 Align::Left,
                                             );
                                         }
-                                        y += 17.0;
+                                        y += 18.0;
                                     }
                                 }
                             }
@@ -715,19 +851,20 @@ fn paint_flyout(hwnd: HWND) {
                         if let Some(err) = &p.error_message {
                             if !err.is_empty() {
                                 if y + 20.0 >= body_top && y <= body_bottom {
+                                    c.draw_icon_warning(24.0, y + 9.0, th.amber);
                                     c.draw_text(
-                                        &format!("▲ {}", err),
-                                        16.0,
+                                        err,
+                                        34.0,
                                         y,
-                                        (w - 32) as f32,
-                                        18.0,
+                                        w - 50.0,
+                                        19.0,
                                         10.5,
                                         false,
                                         th.amber,
                                         Align::Left,
                                     );
                                 }
-                                y += 20.0;
+                                y += 22.0;
                             }
                         }
                     }
@@ -737,9 +874,9 @@ fn paint_flyout(hwnd: HWND) {
                             if y + 18.0 >= body_top && y <= body_bottom {
                                 c.draw_text(
                                     extra,
-                                    16.0,
+                                    18.0,
                                     y,
-                                    (w - 32) as f32,
+                                    w - 36.0,
                                     16.0,
                                     10.5,
                                     false,
@@ -755,39 +892,32 @@ fn paint_flyout(hwnd: HWND) {
                     if expanded_clone.contains(&p.provider_id) {
                         y += 6.0;
                         let drawer_start = y;
-                        let mut drawer_h = 34.0;
+                        let mut drawer_h = 36.0;
                         if p.provider_id == "antigravity" {
-                            drawer_h += 32.0;
+                            drawer_h += 36.0;
                         }
                         if let Some(ls) = &p.local_stats {
                             if ls.has_data && settings_clone.show_local_stats {
-                                drawer_h += 90.0;
+                                drawer_h += 94.0;
                                 if !ls.top_models.is_empty() {
                                     drawer_h += 18.0;
                                 }
                             }
                         }
                         if drawer_start + drawer_h >= body_top && drawer_start <= body_bottom {
-                            c.fill_round_rect(
-                                12.0,
-                                drawer_start,
-                                (w - 24) as f32,
-                                drawer_h,
-                                8.0,
-                                th.card,
-                            );
+                            c.fill_round_rect(14.0, drawer_start, w - 28.0, drawer_h, 9.0, th.card);
                             c.stroke_round_rect(
-                                12.0,
+                                14.0,
                                 drawer_start,
-                                (w - 24) as f32,
+                                w - 28.0,
                                 drawer_h,
-                                8.0,
-                                th.border,
+                                9.0,
+                                th.border_subtle,
                                 1.0,
                             );
                         }
 
-                        y += 6.0;
+                        y += 8.0;
 
                         if p.provider_id == "antigravity" {
                             if y + 26.0 >= body_top && y <= body_bottom {
@@ -797,36 +927,44 @@ fn paint_flyout(hwnd: HWND) {
                                         settings_clone.antigravity_show_gemini,
                                         th.blue,
                                         HitAction::ToggleAgGemini,
-                                        20.0_f32,
-                                        84.0_f32,
+                                        22.0_f32,
+                                        88.0_f32,
                                     ),
                                     (
                                         i18n::pick("Claude & GPT", "Claude & GPT"),
                                         settings_clone.antigravity_show_claude_gpt,
                                         th.accent,
                                         HitAction::ToggleAgClaude,
-                                        110.0_f32,
-                                        112.0_f32,
+                                        118.0_f32,
+                                        116.0_f32,
                                     ),
                                 ];
                                 for (lbl, active, dot_col, act, cx, cw) in chips {
-                                    let bg = if active { th.surface_hover } else { th.bg };
+                                    let idx = hits.len();
+                                    let is_hov = hover_idx == Some(idx);
+                                    let bg = if active {
+                                        with_alpha(dot_col, 28)
+                                    } else if is_hov {
+                                        th.surface
+                                    } else {
+                                        th.bg
+                                    };
                                     let brd = if active { dot_col } else { th.border };
-                                    c.fill_round_rect(cx, y, cw, 24.0, 6.0, bg);
-                                    c.stroke_round_rect(cx, y, cw, 24.0, 6.0, brd, 1.0);
+                                    c.fill_round_rect(cx, y, cw, 26.0, 7.0, bg);
+                                    c.stroke_round_rect(cx, y, cw, 26.0, 7.0, brd, 1.0);
                                     c.fill_circle(
-                                        cx + 11.0,
-                                        y + 12.0,
+                                        cx + 12.0,
+                                        y + 13.0,
                                         3.0,
                                         if active { dot_col } else { th.dim },
                                     );
                                     c.draw_text(
                                         lbl,
-                                        cx + 18.0,
+                                        cx + 20.0,
                                         y,
-                                        cw - 22.0,
-                                        24.0,
-                                        10.5,
+                                        cw - 24.0,
+                                        26.0,
+                                        10.8,
                                         active,
                                         if active { th.text } else { th.dim },
                                         Align::Left,
@@ -835,12 +973,12 @@ fn paint_flyout(hwnd: HWND) {
                                         x: cx,
                                         y,
                                         w: cw,
-                                        h: 24.0,
+                                        h: 26.0,
                                         action: act,
                                     });
                                 }
                             }
-                            y += 32.0;
+                            y += 34.0;
                         }
 
                         if let Some(ls) = &p.local_stats {
@@ -874,12 +1012,22 @@ fn paint_flyout(hwnd: HWND) {
                                             i18n::pick("runs", "işlem")
                                         )
                                     };
-                                    c.draw_text(&left_txt, 20.0, y, 160.0, 20.0, 10.5, true, th.text, Align::Left);
+                                    c.draw_text(
+                                        &left_txt,
+                                        22.0,
+                                        y,
+                                        165.0,
+                                        20.0,
+                                        10.8,
+                                        true,
+                                        th.text,
+                                        Align::Left,
+                                    );
                                     c.draw_text(
                                         &right_txt,
-                                        170.0,
+                                        180.0,
                                         y,
-                                        (w - 190) as f32,
+                                        w - 202.0,
                                         20.0,
                                         10.5,
                                         false,
@@ -887,12 +1035,12 @@ fn paint_flyout(hwnd: HWND) {
                                         Align::Right,
                                     );
                                 }
-                                y += 24.0;
+                                y += 26.0;
 
                                 if y + 60.0 >= body_top && y <= body_bottom {
-                                    c.draw_7day_chart(20.0, y, (w - 40) as f32, 60.0, ls, &th);
+                                    c.draw_7day_chart(22.0, y, w - 44.0, 62.0, ls, &th);
                                 }
-                                y += 66.0;
+                                y += 68.0;
 
                                 if !ls.top_models.is_empty() {
                                     if y + 16.0 >= body_top && y <= body_bottom {
@@ -909,11 +1057,11 @@ fn paint_flyout(hwnd: HWND) {
                                             .collect();
                                         c.draw_text(
                                             &m_str.join(" · "),
-                                            20.0,
+                                            22.0,
                                             y,
-                                            (w - 40) as f32,
+                                            w - 44.0,
                                             16.0,
-                                            9.5,
+                                            9.8,
                                             false,
                                             th.dim,
                                             Align::Left,
@@ -924,210 +1072,242 @@ fn paint_flyout(hwnd: HWND) {
                             }
                         }
 
-                        // Copy & Settings row
+                        // Copy & Configure row
                         if y + 24.0 >= body_top && y <= body_bottom {
                             let is_copied = copied_clone.as_deref() == Some(&p.provider_id);
                             let copy_lbl = if is_copied {
-                                i18n::pick("✓ Copied", "✓ Kopyalandı")
+                                i18n::pick("Copied", "Kopyalandı")
                             } else {
                                 i18n::pick("Copy summary", "Özeti kopyala")
                             };
                             let copy_idx = hits.len();
+                            let copy_hov = hover_idx == Some(copy_idx);
                             c.fill_round_rect(
-                                20.0,
-                                y,
-                                108.0,
                                 22.0,
-                                5.0,
-                                if hover_idx == Some(copy_idx) {
-                                    th.surface_hover
-                                } else {
-                                    th.surface
-                                },
+                                y,
+                                118.0,
+                                24.0,
+                                6.0,
+                                if copy_hov { th.surface_hover } else { th.surface },
                             );
+                            c.stroke_round_rect(22.0, y, 118.0, 24.0, 6.0, th.border, 1.0);
+                            if is_copied {
+                                c.draw_icon_check(34.0, y + 12.0, th.green);
+                            } else {
+                                c.draw_icon_copy(34.0, y + 12.0, th.muted);
+                            }
                             c.draw_text(
                                 copy_lbl,
-                                20.0,
+                                44.0,
                                 y,
-                                108.0,
-                                22.0,
+                                92.0,
+                                24.0,
                                 10.5,
                                 false,
                                 if is_copied { th.green } else { th.text },
-                                Align::Center,
+                                Align::Left,
                             );
                             hits.push(HitBox {
-                                x: 20.0,
+                                x: 22.0,
                                 y,
-                                w: 108.0,
-                                h: 22.0,
+                                w: 118.0,
+                                h: 24.0,
                                 action: HitAction::CopySummary(p.provider_id.clone()),
                             });
 
                             let set_idx = hits.len();
+                            let set_hov = hover_idx == Some(set_idx);
+                            if set_hov {
+                                c.fill_round_rect(w - 104.0, y, 82.0, 24.0, 6.0, th.surface);
+                            }
                             c.draw_text(
-                                i18n::pick("Configure →", "Ayarla →"),
-                                (w - 110) as f32,
+                                i18n::pick("Configure", "Ayarla"),
+                                w - 104.0,
                                 y,
-                                90.0,
-                                22.0,
+                                82.0,
+                                24.0,
                                 10.5,
                                 false,
-                                if hover_idx == Some(set_idx) {
-                                    th.text
-                                } else {
-                                    th.muted
-                                },
-                                Align::Right,
+                                if set_hov { th.text } else { th.muted },
+                                Align::Center,
                             );
                             hits.push(HitBox {
-                                x: (w - 110) as f32,
+                                x: w - 104.0,
                                 y,
-                                w: 90.0,
-                                h: 22.0,
+                                w: 82.0,
+                                h: 24.0,
                                 action: HitAction::Settings,
                             });
                         }
-                        y += 28.0;
+                        y += 30.0;
                     }
                 }
             }
 
             // ---------------- HEADER (painted over scrolled body) ----------------
-            c.fill_rect(0.0, 0.0, w as f32, HEADER_H as f32, th.bg);
-            c.draw_line(0.0, (HEADER_H - 1) as f32, w as f32, (HEADER_H - 1) as f32, th.border, 1.0);
+            c.fill_rect(0.0, 0.0, w, HEADER_H, th.bg);
+            c.draw_line(0.0, HEADER_H - 0.5, w, HEADER_H - 0.5, th.border_subtle, 1.0);
 
             if st.is_refreshing {
-                let bar_w = 84.0;
-                let bx = (st.shimmer_phase * (w as f32 + bar_w)) - bar_w;
-                c.fill_rect(bx, (HEADER_H - 2) as f32, bar_w, 2.0, th.accent);
+                let bar_w = 92.0;
+                let bx = (st.shimmer_phase * (w + bar_w)) - bar_w;
+                c.fill_rect(bx, HEADER_H - 2.0, bar_w, 2.0, th.accent);
             }
 
-            c.draw_icon("app", 14, 12, 20);
-            c.draw_text("AI Usage", 40.0, 0.0, 90.0, HEADER_H as f32, 13.5, true, th.text, Align::Left);
+            c.draw_icon("app", 16.0, 12.0, 22.0);
+            c.draw_text(
+                "AI Usage",
+                44.0,
+                0.0,
+                94.0,
+                HEADER_H,
+                14.0,
+                true,
+                th.text,
+                Align::Left,
+            );
 
             // Drag header region (for pinned HUD mode)
             hits.push(HitBox {
                 x: 0.0,
                 y: 0.0,
-                w: 180.0,
-                h: HEADER_H as f32,
+                w: 190.0,
+                h: HEADER_H,
                 action: HitAction::DragHeader,
             });
 
             let ago = format_ago(st.last_updated_utc);
-            c.draw_text(&ago, 132.0, 0.0, 74.0, HEADER_H as f32, 10.5, false, th.dim, Align::Right);
+            c.draw_text(&ago, 134.0, 0.0, 76.0, HEADER_H, 10.5, false, th.dim, Align::Right);
 
-            // 4 header icon buttons: Refresh, Pin, Compact, Settings
-            let btns = [
-                ("↻", HitAction::Refresh, false),
-                ("📌", HitAction::Pin, st.pinned),
-                ("☰", HitAction::Compact, st.settings.compact_mode),
-                ("⚙", HitAction::Settings, false),
-            ];
-            let mut bx = (w - 14 - 4 * 28) as f32;
-            for (sym, act, active) in btns {
+            // 4 crisp vector icon buttons: Refresh, Pin, Compact, Settings
+            let btn_size = 28.0;
+            let btn_gap = 4.0;
+            let mut bx = w - 14.0 - 4.0 * btn_size - 3.0 * btn_gap;
+            let by = (HEADER_H - btn_size) / 2.0;
+
+            for (kind, act, active) in [
+                (0u8, HitAction::Refresh, false),
+                (1u8, HitAction::Pin, st.pinned),
+                (2u8, HitAction::Compact, st.settings.compact_mode),
+                (3u8, HitAction::Settings, false),
+            ] {
                 let idx = hits.len();
                 let hov = hover_idx == Some(idx);
-                if hov || active {
-                    c.fill_round_rect(
-                        bx,
-                        9.0,
-                        26.0,
-                        26.0,
-                        6.0,
-                        if active { th.surface_hover } else { th.surface },
-                    );
+                if active {
+                    c.fill_round_rect(bx, by, btn_size, btn_size, 7.0, with_alpha(th.accent, 32));
+                    c.stroke_round_rect(bx, by, btn_size, btn_size, 7.0, with_alpha(th.accent, 110), 1.0);
+                } else if hov {
+                    c.fill_round_rect(bx, by, btn_size, btn_size, 7.0, th.surface);
+                    c.stroke_round_rect(bx, by, btn_size, btn_size, 7.0, th.border, 1.0);
                 }
-                c.draw_text(
-                    sym,
-                    bx,
-                    9.0,
-                    26.0,
-                    26.0,
-                    12.5,
-                    false,
-                    if active { th.accent } else if hov { th.text } else { th.muted },
-                    Align::Center,
-                );
+                let icol = if active {
+                    th.accent
+                } else if hov {
+                    th.text
+                } else {
+                    th.muted
+                };
+                let cx = bx + btn_size / 2.0;
+                let cy = by + btn_size / 2.0;
+                match kind {
+                    0 => c.draw_icon_refresh(cx, cy, icol),
+                    1 => c.draw_icon_pin(cx, cy, st.pinned, icol),
+                    2 => c.draw_icon_compact(cx, cy, st.settings.compact_mode, icol),
+                    _ => c.draw_icon_settings(cx, cy, icol),
+                }
                 hits.push(HitBox {
                     x: bx,
-                    y: 9.0,
-                    w: 26.0,
-                    h: 26.0,
+                    y: by,
+                    w: btn_size,
+                    h: btn_size,
                     action: act,
                 });
-                bx += 28.0;
+                bx += btn_size + btn_gap;
             }
 
             // ---------------- FOOTER (painted over scrolled body) ----------------
-            let fy = (h - FOOTER_H) as f32;
-            c.fill_rect(0.0, fy, w as f32, FOOTER_H as f32, th.bg);
-            c.draw_line(0.0, fy, w as f32, fy, th.border, 1.0);
+            let fy = h - FOOTER_H;
+            c.fill_rect(0.0, fy, w, FOOTER_H, th.bg);
+            c.draw_line(0.0, fy + 0.5, w, fy + 0.5, th.border_subtle, 1.0);
 
             let enabled_cnt = st.settings.providers.iter().filter(|p| p.enabled).count();
             let meta = if i18n::is_tr() {
-                format!("{}dk oto · {} servis", st.settings.refresh_interval_minutes, enabled_cnt)
+                format!(
+                    "{}dk oto · {} servis",
+                    st.settings.refresh_interval_minutes, enabled_cnt
+                )
             } else {
-                format!("{}m auto · {} services", st.settings.refresh_interval_minutes, enabled_cnt)
+                format!(
+                    "{}m auto · {} services",
+                    st.settings.refresh_interval_minutes, enabled_cnt
+                )
             };
-            c.draw_text(&meta, 14.0, fy, 155.0, FOOTER_H as f32, 10.5, false, th.dim, Align::Left);
+            c.draw_text(&meta, 16.0, fy, 155.0, FOOTER_H, 10.5, false, th.dim, Align::Left);
+
+            // "+ Providers" pill button
+            let prov_lbl = i18n::pick("+ Providers", "+ Sağlayıcılar");
+            let prov_w = c.measure_text_width(prov_lbl, 11.0, false) + 18.0;
+            let quit_lbl = i18n::pick("Quit", "Çıkış");
+            let quit_w = c.measure_text_width(quit_lbl, 11.0, false) + 16.0;
+
+            let quit_x = w - 14.0 - quit_w;
+            let prov_x = quit_x - 6.0 - prov_w;
+            let fbtn_y = fy + 8.0;
+            let fbtn_h = 24.0;
 
             let prov_idx = hits.len();
-            let prov_lbl = i18n::pick("+ Providers", "+ Sağlayıcılar");
+            let prov_hov = hover_idx == Some(prov_idx);
+            if prov_hov {
+                c.fill_round_rect(prov_x, fbtn_y, prov_w, fbtn_h, 6.0, th.surface);
+                c.stroke_round_rect(prov_x, fbtn_y, prov_w, fbtn_h, 6.0, th.border, 1.0);
+            }
             c.draw_text(
                 prov_lbl,
-                (w - 148) as f32,
-                fy,
-                88.0,
-                FOOTER_H as f32,
+                prov_x,
+                fbtn_y,
+                prov_w,
+                fbtn_h,
                 11.0,
                 false,
-                if hover_idx == Some(prov_idx) { th.text } else { th.muted },
-                Align::Right,
+                if prov_hov { th.text } else { th.muted },
+                Align::Center,
             );
             hits.push(HitBox {
-                x: (w - 148) as f32,
-                y: fy,
-                w: 88.0,
-                h: FOOTER_H as f32,
+                x: prov_x,
+                y: fbtn_y,
+                w: prov_w,
+                h: fbtn_h,
                 action: HitAction::Providers,
             });
 
             let quit_idx = hits.len();
-            let quit_lbl = i18n::pick("Quit", "Çıkış");
+            let quit_hov = hover_idx == Some(quit_idx);
+            if quit_hov {
+                c.fill_round_rect(quit_x, fbtn_y, quit_w, fbtn_h, 6.0, with_alpha(th.red, 28));
+            }
             c.draw_text(
                 quit_lbl,
-                (w - 54) as f32,
-                fy,
-                40.0,
-                FOOTER_H as f32,
+                quit_x,
+                fbtn_y,
+                quit_w,
+                fbtn_h,
                 11.0,
                 false,
-                if hover_idx == Some(quit_idx) { th.red } else { th.dim },
-                Align::Right,
+                if quit_hov { th.red } else { th.dim },
+                Align::Center,
             );
             hits.push(HitBox {
-                x: (w - 54) as f32,
-                y: fy,
-                w: 40.0,
-                h: FOOTER_H as f32,
+                x: quit_x,
+                y: fbtn_y,
+                w: quit_w,
+                h: fbtn_h,
                 action: HitAction::Quit,
             });
 
             st.hitboxes = hits;
-        }
-
-        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-        SelectObject(mem_dc, old_bmp);
-        DeleteObject(mem_bmp);
-        DeleteDC(mem_dc);
-        EndPaint(hwnd, &ps);
-    }
 }
 
 fn hit_test(hits: &[HitBox], x: f32, y: f32) -> Option<usize> {
-    // Reverse order so header/footer buttons take priority over body items
     for (i, hb) in hits.iter().enumerate().rev() {
         if x >= hb.x && x <= hb.x + hb.w && y >= hb.y && y <= hb.y + hb.h {
             return Some(i);
@@ -1160,14 +1340,34 @@ unsafe extern "system" fn flyout_wnd_proc(
         }
         WM_KEYDOWN => {
             if wparam == 0x1B {
-                // ESC
                 ShowWindow(hwnd, SW_HIDE);
             }
             0
         }
+        WM_MOUSELEAVE => {
+            let changed = {
+                let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                let ch = st.hover_idx.is_some();
+                st.hover_idx = None;
+                ch
+            };
+            if changed {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
         WM_MOUSEMOVE => {
-            let x = (lparam & 0xFFFF) as i16 as f32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut tme);
+
+            let scale = dpi_scale(hwnd);
+            let x = (lparam & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as f32 / scale;
             let (changed, is_btn) = {
                 let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
                 let hit = hit_test(&st.hitboxes, x, y);
@@ -1180,15 +1380,16 @@ unsafe extern "system" fn flyout_wnd_proc(
                 (ch, is_b)
             };
             let cur = LoadCursorW(ptr::null_mut(), if is_btn { IDC_HAND } else { IDC_ARROW });
-            windows_sys::Win32::UI::WindowsAndMessaging::SetCursor(cur);
+            SetCursor(cur);
             if changed {
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }
         WM_LBUTTONDOWN => {
-            let x = (lparam & 0xFFFF) as i16 as f32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+            let scale = dpi_scale(hwnd);
+            let x = (lparam & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as f32 / scale;
             let (action, main_hwnd, pinned) = {
                 let st = state().lock().unwrap_or_else(|e| e.into_inner());
                 let act = hit_test(&st.hitboxes, x, y).map(|i| st.hitboxes[i].action.clone());
@@ -1274,7 +1475,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let max_body = MAX_FLYOUT_H - HEADER_H - FOOTER_H;
                 if st.content_h > max_body {
                     let max_scroll = st.content_h - max_body;
-                    st.scroll_y = (st.scroll_y - (delta as i32 / 4)).clamp(0, max_scroll);
+                    st.scroll_y = (st.scroll_y - (delta as f32 / 4.0)).clamp(0.0, max_scroll);
                 }
             }
             InvalidateRect(hwnd, ptr::null(), 0);

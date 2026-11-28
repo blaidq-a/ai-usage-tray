@@ -71,7 +71,7 @@ namespace AIUsageTray
 
             Deactivated += delegate(object sender, EventArgs e)
             {
-                if (!_isPinned) Hide();
+                if (!_isPinned) HideAndTrim();
             };
 
             KeyDown += delegate(object sender, KeyEventArgs e)
@@ -80,9 +80,16 @@ namespace AIUsageTray
                 {
                     _isPinned = false;
                     UpdatePinVisual();
-                    Hide();
+                    HideAndTrim();
                 }
             };
+        }
+
+        public void HideAndTrim()
+        {
+            Hide();
+            if (_providersHost != null) _providersHost.Children.Clear();
+            MemoryTrimmer.ScheduleTrim();
         }
 
         private void BuildUi()

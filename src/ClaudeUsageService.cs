@@ -49,7 +49,10 @@ namespace AIUsageTray
             usage.ProviderId = Id;
             usage.ProviderName = DisplayName;
             usage.IsDetectedLocally = IsDetectedLocally();
-            usage.LocalStats = await Task.Run(delegate { return LocalUsageScanner.ScanClaude(); });
+            if (settings == null || settings.ShowLocalStats)
+            {
+                usage.LocalStats = await Task.Run(delegate { return LocalUsageScanner.ScanClaude(); });
+            }
 
             string sourceLabel;
             string detectedPlan;

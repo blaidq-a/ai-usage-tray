@@ -669,6 +669,7 @@ namespace AIUsageTray
                     BitmapImage bmp = new BitmapImage();
                     bmp.BeginInit();
                     bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.DecodePixelWidth = 64;
                     bmp.StreamSource = stream;
                     bmp.EndInit();
                     if (bmp.CanFreeze) bmp.Freeze();

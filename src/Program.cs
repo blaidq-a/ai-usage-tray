@@ -50,6 +50,49 @@ namespace AIUsageTray
         }
     }
 
+    public static class MemoryTrimmer
+    {
+        [DllImport("psapi.dll", SetLastError = true)]
+        private static extern bool EmptyWorkingSet(IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+
+        private static DateTime _lastTrimUtc = DateTime.MinValue;
+
+        public static void ScheduleTrim()
+        {
+            if ((DateTime.UtcNow - _lastTrimUtc).TotalSeconds < 4.0) return;
+            _lastTrimUtc = DateTime.UtcNow;
+            Task.Run(delegate
+            {
+                try
+                {
+                    Thread.Sleep(400);
+                    TrimNow();
+                }
+                catch { }
+            });
+        }
+
+        public static void TrimNow()
+        {
+            try
+            {
+                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                IntPtr h = System.Diagnostics.Process.GetCurrentProcess().Handle;
+                if (!EmptyWorkingSet(h))
+                {
+                    SetProcessWorkingSetSize(h, new IntPtr(-1), new IntPtr(-1));
+                }
+            }
+            catch { }
+        }
+    }
+
     public class GlobalHotkeyWindow : NativeWindow, IDisposable
     {
         private const int WM_HOTKEY = 0x0312;
@@ -129,6 +172,7 @@ namespace AIUsageTray
         private List<ProviderUsage> _latestUsages = new List<ProviderUsage>();
         private readonly Dictionary<string, bool> _notifiedLowState = new Dictionary<string, bool>();
         private readonly Dictionary<string, double> _lastBucketRemaining = new Dictionary<string, double>();
+        private string _lastTrayVisualKey = "";
         private bool _isFetching = false;
 
         public TrayAppController()
@@ -294,7 +338,11 @@ namespace AIUsageTray
                     TriggerRefresh();
                 });
 
-            _settingsWindow.Closed += delegate(object s, EventArgs e) { _settingsWindow = null; };
+            _settingsWindow.Closed += delegate(object s, EventArgs e)
+            {
+                _settingsWindow = null;
+                MemoryTrimmer.ScheduleTrim();
+            };
             _settingsWindow.Show();
             _settingsWindow.SwitchTab(initialTab ?? "general");
             _settingsWindow.Activate();
@@ -304,7 +352,7 @@ namespace AIUsageTray
         {
             if (_flyout.IsVisible)
             {
-                _flyout.Hide();
+                _flyout.HideAndTrim();
             }
             else
             {
@@ -381,6 +429,10 @@ namespace AIUsageTray
                     _flyout.SetDataWithoutRender(_latestUsages);
                 }
                 UpdateTrayVisuals();
+                if (!_flyout.IsVisible && _settingsWindow == null)
+                {
+                    MemoryTrimmer.ScheduleTrim();
+                }
             }
             catch
             {
@@ -489,10 +541,15 @@ namespace AIUsageTray
         {
             try
             {
+                string tip = TrayIconHelper.BuildTooltipText(_latestUsages);
+                string key = (_settings.TrayIconMode ?? "lowest") + "|" + tip;
+                if (key == _lastTrayVisualKey) return;
+                _lastTrayVisualKey = key;
+
                 Icon oldIcon = _notifyIcon.Icon;
                 _notifyIcon.Icon = TrayIconHelper.CreateStatusIcon(_latestUsages, _settings);
                 if (oldIcon != null) oldIcon.Dispose();
-                _notifyIcon.Text = TrayIconHelper.BuildTooltipText(_latestUsages);
+                _notifyIcon.Text = tip;
             }
             catch { }
         }

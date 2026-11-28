@@ -1,0 +1,87 @@
+<div align="center">
+
+<img src="assets/icons/app.png" width="96" height="96" alt="AI Usage Tray Logo" />
+
+# AI Usage Tray
+
+**Lightweight native Windows 10/11 system tray monitor for AI usage quotas, reset countdowns, and daily token estimates.**
+
+[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows&logoColor=white)](#build--run)
+[![.NET](https://img.shields.io/badge/.NET-Native%20WPF-512BD4?style=flat-square&logo=dotnet&logoColor=white)](#build--run)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-34D399?style=flat-square)](#build--run)
+[![License: MIT](https://img.shields.io/badge/License-MIT-F97316?style=flat-square)](LICENSE)
+
+*Track **Claude**, **Antigravity**, **OpenAI Codex**, **Gemini CLI**, **GitHub Copilot**, **Cursor**, and **OpenRouter** right from your taskbar — zero background bloat, single ~460 KB executable.*
+
+</div>
+
+---
+
+## Preview
+
+### Taskbar Flyout — Detailed & Compact Modes
+<p align="center">
+  <img src="assets/screenshots/preview-flyout.png" alt="AI Usage Tray — Detailed & Compact Flyout" width="100%" />
+</p>
+
+### Settings — Providers & General Customization
+<p align="center">
+  <img src="assets/screenshots/preview-settings-providers.png" alt="AI Usage Tray — Providers Settings" width="49%" />
+  <img src="assets/screenshots/preview-settings-general.png" alt="AI Usage Tray — General Settings" width="49%" />
+</p>
+
+---
+
+## Features
+
+- **Minimalist AgentMeter-Inspired UI:** Crisp ClearType Display typography, 3 dark themes (`Charcoal`, `OLED Black`, `Translucent Glass`), instant zero-flicker open, subtle shimmer refresh bar, custom dark tray right-click menu, and built-in **English / Türkçe** language switcher (English by default).
+- **Pace Markers & Early Depletion Warnings:** Vertical time-pace ticks show where your quota should be linearly, and orange pace alerts warn when your current burn rate will run out before reset.
+- **Local Token & API Cost Estimates:** Automatically scans local session JSONL logs (Claude Code `~/.claude/projects`, Codex `~/.codex/sessions`) and local Antigravity session history to display daily/7-day token counts, estimated API value, and an expandable **7-day mini activity bar chart**.
+- **Antigravity Model Group Filtering:** Independently toggle **Gemini models** and **Claude & GPT models** right from the flyout drawer, Settings, or the tray right-click menu.
+- **Pin & HUD Mode (`⌖`) + Global Hotkey (`Ctrl + Alt + U`):** Pin and drag the card anywhere on screen as an always-on-top mini HUD, or toggle it instantly from any app or game.
+- **Dynamic System Tray Icon & Notifications:** 4 tray icon styles (`Lowest %`, `Dual Bar`, `Claude %`, `Minimal Dot`) plus optional low-limit threshold and quota-reset Windows notifications.
+- **Zero Console Window Flash:** Background CLI queries (`agy`, `gh`) run via native Win32 `CreateProcessW` with `CREATE_NO_WINDOW` + `SW_HIDE` redirected pipes.
+
+---
+
+## Supported Providers
+
+| Provider | How It Connects | Metrics Shown |
+|---|---|---|
+| **Claude** | Auto-reads `~/.claude/.credentials.json` (or manual OAuth token) | `5H`, `WK`, Sonnet/Opus/Extra limits, real plan badge, local JSONL token & cost stats |
+| **Antigravity** | Auto-runs official `agy -p "/usage"` CLI (zero token required) + manual fallback | `5H` & `WK` for Gemini models and Claude/GPT models (toggleable), local session chart |
+| **OpenAI Codex** | Auto-reads `~/.codex/auth.json` (or manual token) | `5H`, `WK`, real plan badge, credit balance, local JSONL stats |
+| **GitHub Copilot** | Auto via `gh auth token` (or GitHub PAT) | Monthly Premium Requests, Chat, Completions, real plan badge |
+| **Gemini CLI** | `~/.gemini/oauth_creds.json` (for Workspace/enterprise accounts) | Pro & Flash model quotas |
+| **Cursor** | `WorkosCursorSessionToken` session cookie | Monthly Fast/Premium request quota |
+| **OpenRouter** | OpenRouter API key | Credit limit, remaining balance, daily & weekly spend |
+
+---
+
+## Build & Run
+
+No SDK install or NuGet packages required — it compiles in ~2 seconds using the built-in Windows .NET Framework C# compiler (`csc.exe`):
+
+```powershell
+git clone https://github.com/blaidq-a/ai-usage-tray.git
+cd ai-usage-tray
+.\build.ps1
+```
+
+Then double-click the generated `AIUsageTray.exe`.
+
+> **Tip:** Drag the tray icon out of the Windows `^` overflow menu onto your taskbar to keep your live remaining percentage always visible.
+
+---
+
+## Privacy & Security
+
+- **100% Local & Direct:** All requests go directly from your PC to the respective provider endpoints over HTTPS (TLS 1.2). No intermediary server, no analytics, no telemetry.
+- **Encrypted Storage:** Any manually entered tokens or API keys are stored locally in `%LOCALAPPDATA%\AIUsageTray\settings.json` encrypted with **Windows DPAPI (`DataProtectionScope.CurrentUser`)**.
+- **Clean Architecture:** Zero external dependencies, readable single-folder C# source under [`src/`](src/).
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

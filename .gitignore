@@ -1,0 +1,16 @@
+# Compiled binaries & build outputs
+*.exe
+*.dll
+*.pdb
+*.tmp
+bin/
+obj/
+
+# Local settings, logs & IDE artifacts
+settings.json
+*.log
+*.user
+.vs/
+.vscode/
+Thumbs.db
+desktop.ini

@@ -58,9 +58,9 @@
 
 ---
 
-## Build & Run
+## Download & Run
 
-No SDK install or NuGet packages required — it compiles in ~2 seconds using the built-in Windows .NET Framework C# compiler (`csc.exe`):
+Download the ready-to-run single-file executable from the [**Latest Release**](https://github.com/blaidq-a/ai-usage-tray/releases/latest) (`AIUsageTray.exe`, ~480 KB — no installation required), or build from source in ~2 seconds using the built-in Windows .NET Framework C# compiler (`csc.exe`):
 
 ```powershell
 git clone https://github.com/blaidq-a/ai-usage-tray.git

@@ -6,12 +6,12 @@
 
 **Lightweight native Windows 10/11 system tray monitor for AI usage quotas, reset countdowns, and daily token estimates.**
 
-[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows&logoColor=white)](#build--run)
-[![.NET](https://img.shields.io/badge/.NET-Native%20WPF-512BD4?style=flat-square&logo=dotnet&logoColor=white)](#build--run)
-[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-34D399?style=flat-square)](#build--run)
+[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows&logoColor=white)](#download--run)
+[![Rust](https://img.shields.io/badge/Rust-Native%20Win32-DEA584?style=flat-square&logo=rust&logoColor=black)](#download--run)
+[![RAM](https://img.shields.io/badge/RAM-~5%20MB-34D399?style=flat-square)](#download--run)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F97316?style=flat-square)](LICENSE)
 
-*Track **Claude**, **Antigravity**, **OpenAI Codex**, **Gemini CLI**, **GitHub Copilot**, **Cursor**, and **OpenRouter** right from your taskbar — zero background bloat, single ~460 KB executable.*
+*Track **Claude**, **Antigravity**, **OpenAI Codex**, **Gemini CLI**, **GitHub Copilot**, **Cursor**, and **OpenRouter** right from your taskbar — ultra-lightweight native Rust + Win32 (~5 MB RAM, single ~820 KB executable, zero runtime dependencies).*
 
 </div>
 
@@ -60,7 +60,7 @@
 
 ## Download & Run
 
-Download the ready-to-run single-file executable from the [**Latest Release**](https://github.com/blaidq-a/ai-usage-tray/releases/latest) (`AIUsageTray.exe`, ~480 KB — no installation required), or build from source in ~2 seconds using the built-in Windows .NET Framework C# compiler (`csc.exe`):
+Download the ready-to-run single-file executable from the [**Latest Release**](https://github.com/blaidq-a/ai-usage-tray/releases/latest) (`AIUsageTray.exe`, ~820 KB — no installation or runtime required), or build from source with Rust (`cargo`):
 
 ```powershell
 git clone https://github.com/blaidq-a/ai-usage-tray.git
@@ -78,7 +78,7 @@ Then double-click the generated `AIUsageTray.exe`.
 
 - **100% Local & Direct:** All requests go directly from your PC to the respective provider endpoints over HTTPS (TLS 1.2). No intermediary server, no analytics, no telemetry.
 - **Encrypted Storage:** Any manually entered tokens or API keys are stored locally in `%LOCALAPPDATA%\AIUsageTray\settings.json` encrypted with **Windows DPAPI (`DataProtectionScope.CurrentUser`)**.
-- **Clean Architecture:** Zero external dependencies, readable single-folder C# source under [`src/`](src/).
+- **Clean Native Architecture:** Written in pure Rust + Win32/GDI+/WinHTTP (~5 MB private RAM, no Electron, no WebView2, no .NET CLR) under [`src/`](src/).
 
 ---
 

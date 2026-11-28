@@ -5,6 +5,7 @@
 *.tmp
 bin/
 obj/
+target/
 
 # Local settings, logs & IDE artifacts
 settings.json

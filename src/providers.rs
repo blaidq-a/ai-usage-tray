@@ -6,14 +6,173 @@ use crate::scanner;
 use crate::winhttp::https_request;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
+use std::ffi::c_void;
 use std::fs;
-use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::ptr;
 use std::sync::{Mutex, OnceLock};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
+    STARTF_USESTDHANDLES, STARTUPINFOW,
+};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[repr(C)]
+struct SecAttr {
+    n_length: u32,
+    lp_security_descriptor: *mut c_void,
+    b_inherit_handle: i32,
+}
+
+#[repr(C)]
+struct JobBasicLimitInfo {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[repr(C)]
+struct JobExtendedLimitInfo {
+    basic: JobBasicLimitInfo,
+    io_info: [u64; 6],
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn CreateDesktopW(
+        lpsz_desktop: *const u16,
+        lpsz_device: *const u16,
+        p_devmode: *mut c_void,
+        dw_flags: u32,
+        dw_desired_access: u32,
+        lpsa: *const c_void,
+    ) -> *mut c_void;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreatePipe(
+        h_read_pipe: *mut HANDLE,
+        h_write_pipe: *mut HANDLE,
+        lp_pipe_attributes: *const SecAttr,
+        n_size: u32,
+    ) -> i32;
+    fn CreateFileW(
+        lp_file_name: *const u16,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: *const SecAttr,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: HANDLE,
+    ) -> HANDLE;
+    fn ReadFile(
+        h_file: HANDLE,
+        lp_buffer: *mut u8,
+        n_number_of_bytes_to_read: u32,
+        lp_number_of_bytes_read: *mut u32,
+        lp_overlapped: *mut c_void,
+    ) -> i32;
+    fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> HANDLE;
+    fn SetInformationJobObject(
+        h_job: HANDLE,
+        job_object_info_class: u32,
+        lp_job_object_info: *const c_void,
+        cb_job_object_info_length: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> i32;
+    fn TerminateJobObject(h_job: HANDLE, u_exit_code: u32) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHQueryUserNotificationState(pquns: *mut i32) -> i32;
+}
+
+static HIDDEN_DESKTOP: OnceLock<usize> = OnceLock::new();
+static AGY_CACHE: OnceLock<Mutex<Option<ProviderUsage>>> = OnceLock::new();
+
+fn agy_cache() -> &'static Mutex<Option<ProviderUsage>> {
+    AGY_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn to_wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Ensures a persistent invisible Win32 desktop exists so spawned CLIs AND ALL their
+/// child/grandchild processes (e.g. agy --bg-updater -> agy --version -> conhost.exe)
+/// can NEVER create a visible window or steal focus on the user's Default desktop.
+fn ensure_hidden_desktop() -> bool {
+    let h = *HIDDEN_DESKTOP.get_or_init(|| unsafe {
+        let name = to_wide_z("AIUsageTray_HiddenDesk");
+        // DESKTOP_ALL_ACCESS = 0x001F01FF
+        let hdesk = CreateDesktopW(
+            name.as_ptr(),
+            ptr::null(),
+            ptr::null_mut(),
+            0,
+            0x001F_01FF,
+            ptr::null(),
+        );
+        hdesk as usize
+    });
+    h != 0
+}
+
+/// Returns true when the user is in an exclusive Direct3D fullscreen game (QUNS_RUNNING_D3D_FULL_SCREEN = 3).
+pub fn is_fullscreen_game_active() -> bool {
+    unsafe {
+        let mut state: i32 = 0;
+        SHQueryUserNotificationState(&mut state) == 0 && state == 3
+    }
+}
+
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| b == b' ' || b == b'\t' || b == b'"') {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
 
 struct ClaudeBackoffCache {
     last_good: Option<ProviderUsage>,
@@ -136,58 +295,163 @@ pub fn launch_cli_login(id: &str) {
     }
 }
 
-/// Runs a CLI binary silently without any console window flash (CREATE_NO_WINDOW + clean cwd).
+/// Runs a CLI binary on an isolated invisible Win32 desktop + Job Object so neither the binary
+/// nor ANY of its child/grandchild processes (like `agy --bg-updater` -> `conhost.exe`) can EVER
+/// flash a black console window or disrupt fullscreen games.
 fn run_silent_cli(exe: &str, args: &[&str], timeout_secs: u64) -> Result<(i32, String, String), String> {
     let cwd = settings_dir();
     let _ = fs::create_dir_all(&cwd);
 
-    let mut child = Command::new(exe)
-        .args(args)
-        .current_dir(&cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let mut cmd_str = quote_win_arg(exe);
+    for a in args {
+        cmd_str.push(' ');
+        cmd_str.push_str(&quote_win_arg(a));
+    }
+    let mut cmd_w = to_wide_z(&cmd_str);
+    let cwd_w = to_wide_z(&cwd.to_string_lossy());
+    let mut desk_w = to_wide_z("WinSta0\\AIUsageTray_HiddenDesk");
+    let use_hidden_desk = ensure_hidden_desktop();
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    unsafe {
+        let sa = SecAttr {
+            n_length: std::mem::size_of::<SecAttr>() as u32,
+            lp_security_descriptor: ptr::null_mut(),
+            b_inherit_handle: 1,
+        };
 
-    let out_handle = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.read_to_string(&mut s);
+        let mut out_rd: HANDLE = ptr::null_mut();
+        let mut out_wr: HANDLE = ptr::null_mut();
+        let mut err_rd: HANDLE = ptr::null_mut();
+        let mut err_wr: HANDLE = ptr::null_mut();
+
+        if CreatePipe(&mut out_rd, &mut out_wr, &sa, 0) == 0 {
+            return Err("CreatePipe stdout failed".to_string());
         }
-        s
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.read_to_string(&mut s);
+        if CreatePipe(&mut err_rd, &mut err_wr, &sa, 0) == 0 {
+            CloseHandle(out_rd);
+            CloseHandle(out_wr);
+            return Err("CreatePipe stderr failed".to_string());
         }
-        s
-    });
+        SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(err_rd, HANDLE_FLAG_INHERIT, 0);
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    let exit_code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(-1),
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("Timeout".to_string());
+        let nul_w = to_wide_z("NUL");
+        let nul_h = CreateFileW(
+            nul_w.as_ptr(),
+            0x8000_0000, // GENERIC_READ
+            3,           // FILE_SHARE_READ | FILE_SHARE_WRITE
+            &sa,
+            3, // OPEN_EXISTING
+            0,
+            ptr::null_mut(),
+        );
+
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+        si.wShowWindow = 0; // SW_HIDE
+        si.hStdInput = if nul_h != INVALID_HANDLE_VALUE { nul_h } else { ptr::null_mut() };
+        si.hStdOutput = out_wr;
+        si.hStdError = err_wr;
+        if use_hidden_desk {
+            si.lpDesktop = desk_w.as_mut_ptr();
+        }
+
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let created = CreateProcessW(
+            ptr::null(),
+            cmd_w.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1, // bInheritHandles = TRUE
+            CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            ptr::null(),
+            cwd_w.as_ptr(),
+            &si,
+            &mut pi,
+        );
+
+        // Close parent ends of child stdio handles immediately
+        CloseHandle(out_wr);
+        CloseHandle(err_wr);
+        if nul_h != INVALID_HANDLE_VALUE && !nul_h.is_null() {
+            CloseHandle(nul_h);
+        }
+
+        if created == 0 {
+            CloseHandle(out_rd);
+            CloseHandle(err_rd);
+            return Err("CreateProcessW failed".to_string());
+        }
+
+        // Attach to a Job Object with KILL_ON_JOB_CLOSE so bg-updater children cannot outlive the call
+        let h_job = CreateJobObjectW(ptr::null(), ptr::null());
+        if !h_job.is_null() {
+            let mut info: JobExtendedLimitInfo = std::mem::zeroed();
+            info.basic.limit_flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            let _ = SetInformationJobObject(
+                h_job,
+                9, // JobObjectExtendedLimitInformation
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JobExtendedLimitInfo>() as u32,
+            );
+            let _ = AssignProcessToJobObject(h_job, pi.hProcess);
+        }
+
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
+
+        let out_rd_num = out_rd as usize;
+        let err_rd_num = err_rd as usize;
+        let read_all = |h_num: usize| -> String {
+            let h = h_num as HANDLE;
+            let mut data = Vec::with_capacity(4096);
+            let mut buf = [0u8; 4096];
+            loop {
+                let mut n: u32 = 0;
+                let ok = ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut n, ptr::null_mut());
+                if ok == 0 || n == 0 {
+                    break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(60));
+                data.extend_from_slice(&buf[..n as usize]);
+                if data.len() > 256 * 1024 {
+                    break;
+                }
             }
-            Err(e) => return Err(e.to_string()),
-        }
-    };
+            CloseHandle(h);
+            String::from_utf8_lossy(&data).to_string()
+        };
 
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
-    Ok((exit_code, stdout, stderr))
+        let out_t = std::thread::spawn(move || read_all(out_rd_num));
+        let err_t = std::thread::spawn(move || read_all(err_rd_num));
+
+        let wait_res = WaitForSingleObject(pi.hProcess, (timeout_secs * 1000) as u32);
+        let mut exit_code: u32 = 1;
+        let timed_out = wait_res != 0; // WAIT_OBJECT_0 == 0
+        if timed_out {
+            if !h_job.is_null() {
+                TerminateJobObject(h_job, 1);
+            } else {
+                TerminateProcess(pi.hProcess, 1);
+            }
+        } else {
+            GetExitCodeProcess(pi.hProcess, &mut exit_code);
+        }
+
+        // Closing h_job cleanly terminates any lingering bg-updater child processes
+        if !h_job.is_null() {
+            CloseHandle(h_job);
+        }
+        CloseHandle(pi.hProcess);
+
+        let stdout = out_t.join().unwrap_or_default();
+        let stderr = err_t.join().unwrap_or_default();
+        if timed_out {
+            Err("Timeout".to_string())
+        } else {
+            Ok((exit_code as i32, stdout, stderr))
+        }
+    }
 }
 
 pub fn find_agy_exe() -> Option<PathBuf> {
@@ -466,6 +730,14 @@ fn fetch_antigravity(settings: &AppSettings) -> ProviderUsage {
         u.local_stats = Some(scanner::scan_antigravity_activity(7));
     }
 
+    // While a fullscreen Direct3D game is active, return cached live quota instead of spawning CLI.
+    if is_fullscreen_game_active() {
+        if let Some(mut cached) = agy_cache().lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            cached.local_stats = u.local_stats;
+            return cached;
+        }
+    }
+
     let Some(agy_path) = find_agy_exe() else {
         if settings.antigravity_has_manual_data {
             return apply_antigravity_manual(u, settings);
@@ -550,6 +822,7 @@ fn fetch_antigravity(settings: &AppSettings) -> ProviderUsage {
                 u.is_connected = true;
                 u.status_code = "live".to_string();
                 u.last_updated_utc = Some(Utc::now());
+                *agy_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(u.clone());
                 return u;
             }
 

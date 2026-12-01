@@ -606,8 +606,30 @@ fn parse_claude_plan(sub: &str, tier: &str) -> Option<String> {
     }
 }
 
+fn find_claude_exe() -> Option<PathBuf> {
+    let candidates = [
+        user_home().join(".local").join("bin").join("claude.exe"),
+        local_app_data().join("Programs").join("claude").join("claude.exe"),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return Some(c);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(';') {
+            let p = PathBuf::from(dir).join("claude.exe");
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 struct ClaudeCredentials {
     token: String,
+    refresh_token: Option<String>,
     expires_at_ms: Option<i64>,
     account: u64,
     plan: Option<String>,
@@ -623,6 +645,7 @@ impl ClaudeCredentials {
         if token.is_empty() {
             return Ok(None);
         }
+        let refresh = field("refreshToken");
         let account = field("accountUuid");
         let mut hasher = DefaultHasher::new();
         if account.is_empty() {
@@ -632,10 +655,92 @@ impl ClaudeCredentials {
         }
         Ok(Some(Self {
             token: token.to_string(),
+            refresh_token: if refresh.is_empty() { None } else { Some(refresh.to_string()) },
             expires_at_ms: oauth.get("expiresAt").and_then(Value::as_i64).filter(|ms| *ms > 0),
             account: hasher.finish(),
             plan: parse_claude_plan(field("subscriptionType"), field("rateLimitTier")),
         }))
+    }
+
+    fn is_expired(&self) -> bool {
+        self.expires_at_ms
+            .is_some_and(|ms| ms <= Utc::now().timestamp_millis() + 60_000)
+    }
+
+    /// Silently refreshes an expired Claude OAuth accessToken without requiring `claude login`.
+    /// Tries official `claude auth status` first (if installed), then falls back to OAuth
+    /// `refresh_token` grant and preserves all other fields in `~/.claude/.credentials.json`.
+    fn refresh_and_save(&self, path: &Path) -> Option<Self> {
+        if !is_fullscreen_game_active() {
+            if let Some(claude_exe) = find_claude_exe() {
+                let exe_str = claude_exe.to_string_lossy().to_string();
+                let _ = run_silent_cli(&exe_str, &["auth", "status"], 10);
+                if let Ok(Some(fresh)) = Self::read(path) {
+                    if fresh.token != self.token && !fresh.is_expired() {
+                        return Some(fresh);
+                    }
+                }
+            }
+        }
+
+        let rt = self.refresh_token.as_deref()?;
+        let body = serde_json::json!({
+            "grant_type": "refresh_token",
+            "refresh_token": rt,
+            "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+        })
+        .to_string();
+
+        let resp = https_request(
+            "POST",
+            "console.anthropic.com",
+            "/v1/oauth/token",
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json"),
+            ],
+            Some(&body),
+            12000,
+        )
+        .ok()?;
+
+        if resp.status != 200 {
+            return None;
+        }
+        let tok_json: Value = serde_json::from_str(&resp.body).ok()?;
+        let new_access = tok_json
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let new_refresh = tok_json
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expires_in = tok_json
+            .get("expires_in")
+            .and_then(Value::as_i64)
+            .unwrap_or(28800);
+        let new_expires_ms = Utc::now().timestamp_millis() + expires_in * 1000;
+
+        let raw = fs::read_to_string(path).ok()?;
+        let mut doc: Value = serde_json::from_str(&raw).ok()?;
+        let target = if doc.get("claudeAiOauth").and_then(Value::as_object).is_some() {
+            doc.get_mut("claudeAiOauth").and_then(Value::as_object_mut)?
+        } else {
+            doc.as_object_mut()?
+        };
+        target.insert("accessToken".to_string(), Value::String(new_access.to_string()));
+        target.insert("expiresAt".to_string(), Value::Number(new_expires_ms.into()));
+        if let Some(nr) = new_refresh {
+            target.insert("refreshToken".to_string(), Value::String(nr.to_string()));
+        }
+
+        if let Ok(serialized) = serde_json::to_string_pretty(&doc) {
+            let _ = fs::write(path, serialized);
+        }
+        Self::read(path).ok().flatten()
     }
 
     fn quota(&self) -> Result<Option<crate::winhttp::HttpResponse>, String> {
@@ -717,13 +822,24 @@ fn fetch_claude_quota() -> ProviderUsage {
 
     let mut resp = credentials.quota();
     if resp.as_ref().is_ok_and(|r| r.as_ref().is_none_or(|r| matches!(r.status, 401 | 403))) {
+        let mut updated = false;
         if let Ok(Some(new)) = read_credentials() {
-            if new.token != credentials.token || new.expires_at_ms != credentials.expires_at_ms {
-                // Claude Code may have refreshed its own credentials during the request.
+            if (new.token != credentials.token || new.expires_at_ms != credentials.expires_at_ms)
+                && !new.is_expired()
+            {
                 credentials = new;
-                cache.select_account(Some(credentials.account));
-                resp = credentials.quota();
+                updated = true;
             }
+        }
+        if !updated {
+            if let Some(refreshed) = credentials.refresh_and_save(&cred_path) {
+                credentials = refreshed;
+                updated = true;
+            }
+        }
+        if updated {
+            cache.select_account(Some(credentials.account));
+            resp = credentials.quota();
         }
     }
     u.plan_tag = credentials.plan;

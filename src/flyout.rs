@@ -4,10 +4,13 @@ use crate::gfx::{
 };
 use crate::i18n;
 use crate::models::{AppSettings, LocalUsageStats, ProviderUsage};
+use crate::providers;
+use crate::reactions;
 use chrono::Utc;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
@@ -25,7 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
     SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_SHOWWINDOW, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -38,6 +41,8 @@ pub const ACT_TOGGLE_COMPACT: usize = 4;
 pub const ACT_TOGGLE_AG_GEMINI: usize = 5;
 pub const ACT_TOGGLE_AG_CLAUDE: usize = 6;
 pub const ACT_QUIT: usize = 7;
+pub const ACT_RECHECK_AUTH: usize = 8;
+const WM_CLAUDE_LOGIN_DONE: u32 = 0x8000 + 23;
 
 const FLYOUT_W: f32 = 356.0;
 const MAX_FLYOUT_H: f32 = 640.0;
@@ -45,6 +50,9 @@ const HEADER_H: f32 = 46.0;
 const FOOTER_H: f32 = 40.0;
 const TIMER_SHIMMER: usize = 201;
 const TIMER_COPIED: usize = 202;
+const TIMER_REACTION: usize = 203;
+const SHAKE_MS: u64 = 420;
+const REACTION_MS: u64 = 2400;
 
 #[derive(Clone)]
 enum HitAction {
@@ -54,6 +62,8 @@ enum HitAction {
     Settings,
     Providers,
     Quit,
+    React(String),
+    ClaudeLogin,
     ToggleExpand(String),
     ToggleAgGemini,
     ToggleAgClaude,
@@ -70,6 +80,21 @@ struct HitBox {
     action: HitAction,
 }
 
+struct Reaction {
+    provider_id: String,
+    line_index: usize,
+    started: Instant,
+}
+
+impl Reaction {
+    fn offset(&self) -> (f32, f32) {
+        let progress = (self.started.elapsed().as_secs_f32() * 1000.0 / SHAKE_MS as f32).min(1.0);
+        let phase = progress * std::f32::consts::TAU * 3.0;
+        let decay = 1.0 - progress;
+        (5.0 * phase.sin() * decay, -3.0 * phase.sin().abs() * decay)
+    }
+}
+
 struct FlyoutState {
     hwnd: usize,
     main_hwnd: usize,
@@ -80,6 +105,10 @@ struct FlyoutState {
     is_refreshing: bool,
     shimmer_phase: f32,
     copied_provider: Option<String>,
+    reaction: Option<Reaction>,
+    next_reaction: HashMap<String, usize>,
+    claude_login_running: bool,
+    claude_login_failed: bool,
     scroll_y: f32,
     content_h: f32,
     hover_idx: Option<usize>,
@@ -101,6 +130,10 @@ fn state() -> &'static Mutex<FlyoutState> {
             is_refreshing: false,
             shimmer_phase: 0.0,
             copied_provider: None,
+            reaction: None,
+            next_reaction: HashMap::new(),
+            claude_login_running: false,
+            claude_login_failed: false,
             scroll_y: 0.0,
             content_h: 220.0,
             hover_idx: None,
@@ -162,8 +195,17 @@ pub fn update_data(settings: &AppSettings, results: &[ProviderUsage], is_refresh
         let theme_changed = st.settings.theme_mode != settings.theme_mode;
         st.settings = settings.clone();
         st.results = results.to_vec();
+        if results.iter().any(|p| p.provider_id == "claude" && p.status_code == "live") {
+            st.claude_login_failed = false;
+        }
+        // Only stamp the time when a refresh actually finishes (refreshing -> idle),
+        // not on every periodic tick / settings change, otherwise it never ages.
+        let refresh_finished = st.is_refreshing && !is_refreshing;
         st.is_refreshing = is_refreshing;
-        if !is_refreshing && !results.is_empty() {
+        if !is_refreshing
+            && !results.is_empty()
+            && (refresh_finished || st.last_updated_utc.is_none())
+        {
             st.last_updated_utc = Some(Utc::now());
         }
         let h = st.hwnd as HWND;
@@ -237,8 +279,8 @@ fn measure_content_height(st: &FlyoutState) -> f32 {
                 y += 25.0; // progress bar row
                 if !st.settings.compact_mode {
                     let has_reset = b.resets_at_utc.is_some();
-                    let has_warn =
-                        st.settings.show_pace_warnings && b.format_pace_warning().is_some();
+                    let has_warn = b.is_available
+                        && st.settings.show_pace_warnings && b.format_pace_warning().is_some();
                     if has_reset || b.detail_text.is_some() {
                         y += 16.0;
                     }
@@ -249,10 +291,8 @@ fn measure_content_height(st: &FlyoutState) -> f32 {
             }
         }
 
-        if let Some(err) = &p.error_message {
-            if !err.is_empty() {
-                y += 22.0;
-            }
+        if !p.buckets.is_empty() && p.error_message.as_ref().is_some_and(|msg| !msg.is_empty()) {
+            y += 22.0;
         }
         if let Some(extra) = &p.extra_summary {
             if !extra.is_empty() && !st.settings.compact_mode {
@@ -556,6 +596,7 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
             let body_top = HEADER_H;
             let body_bottom = h - FOOTER_H;
             let mut y = body_top + 10.0 - st.scroll_y;
+            let mut reaction_bubble = None;
 
             if st.results.is_empty() {
                 c.draw_text(
@@ -584,24 +625,45 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                         y += 8.0;
                     }
 
-                    // Provider header row (clickable to expand/collapse)
+                    // The provider reacts on click. Its chevron controls the details.
                     let hdr_y = y;
                     let hdr_h = 30.0;
                     if hdr_y + hdr_h >= body_top && hdr_y <= body_bottom {
                         let hit_i = hits.len();
-                        let is_hov = hover_idx == Some(hit_i);
-                        if is_hov {
+                        let row_hovered = hover_idx == Some(hit_i);
+                        let chevron_hovered = hover_idx == Some(hit_i + 1);
+                        if row_hovered || chevron_hovered {
                             c.fill_round_rect(10.0, hdr_y, w - 20.0, hdr_h, 7.0, th.surface);
                         }
+                        let hit_top = hdr_y.max(body_top);
+                        let hit_h = (hdr_y + hdr_h).min(body_bottom) - hit_top;
                         hits.push(HitBox {
                             x: 10.0,
-                            y: hdr_y,
-                            w: w - 20.0,
-                            h: hdr_h,
+                            y: hit_top,
+                            w: w - 44.0,
+                            h: hit_h,
+                            action: HitAction::React(p.provider_id.clone()),
+                        });
+                        hits.push(HitBox {
+                            x: w - 34.0,
+                            y: hit_top,
+                            w: 24.0,
+                            h: hit_h,
                             action: HitAction::ToggleExpand(p.provider_id.clone()),
                         });
 
-                        c.draw_icon(&p.provider_id, 16.0, hdr_y + 5.0, 20.0);
+                        let mut offset = (0.0, 0.0);
+                        if let Some(reaction) = st.reaction.as_ref().filter(|r| {
+                            r.provider_id == p.provider_id
+                                && r.started.elapsed() < Duration::from_millis(REACTION_MS)
+                        }) {
+                            offset = reaction.offset();
+                            reaction_bubble = Some((
+                                reactions::line(&p.provider_id, reaction.line_index),
+                                hdr_y,
+                            ));
+                        }
+                        c.draw_icon(&p.provider_id, 16.0 + offset.0, hdr_y + 5.0 + offset.1, 20.0);
                         c.draw_text(
                             &p.provider_name,
                             43.0,
@@ -664,32 +726,13 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                             w - 22.0,
                             hdr_y + hdr_h / 2.0,
                             expanded_clone.contains(&p.provider_id),
-                            if is_hov { th.text } else { th.dim },
+                            if chevron_hovered { th.text } else { th.dim },
                         );
                     }
                     y += 32.0;
 
                     // Buckets
-                    if p.buckets.is_empty() {
-                        if y + 24.0 >= body_top && y <= body_bottom {
-                            let msg = p
-                                .error_message
-                                .as_deref()
-                                .unwrap_or(i18n::pick("No quota data", "Kota verisi yok"));
-                            c.draw_text(
-                                msg,
-                                18.0,
-                                y,
-                                w - 36.0,
-                                22.0,
-                                11.0,
-                                false,
-                                th.muted,
-                                Align::Left,
-                            );
-                        }
-                        y += 28.0;
-                    } else {
+                    if !p.buckets.is_empty() {
                         let mut last_group = String::new();
                         for b in &p.buckets {
                             if !b.group_key.is_empty() && b.group_key != last_group {
@@ -727,7 +770,7 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                                 let display_pct = if show_used { b.utilization_pct } else { rem };
                                 let fill_frac = (display_pct / 100.0) as f32;
                                 let bcol = bar_color_for_remaining(rem, &th);
-                                let pace = if settings_clone.show_pace_markers {
+                                let pace = if b.is_available && settings_clone.show_pace_markers {
                                     b.remaining_time_fraction().map(|f| {
                                         if show_used {
                                             (1.0 - f) as f32
@@ -826,7 +869,7 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                                     }
                                     y += 16.0;
                                 }
-                                if settings_clone.show_pace_warnings {
+                                if b.is_available && settings_clone.show_pace_warnings {
                                     if let Some(warn) = b.format_pace_warning() {
                                         if y + 18.0 >= body_top && y <= body_bottom {
                                             c.draw_icon_warning(60.0, y + 6.0, th.amber);
@@ -848,25 +891,49 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                             }
                         }
 
-                        if let Some(err) = &p.error_message {
-                            if !err.is_empty() {
-                                if y + 20.0 >= body_top && y <= body_bottom {
-                                    c.draw_icon_warning(24.0, y + 9.0, th.amber);
-                                    c.draw_text(
-                                        err,
-                                        34.0,
-                                        y,
-                                        w - 50.0,
-                                        19.0,
-                                        10.5,
-                                        false,
-                                        th.amber,
-                                        Align::Left,
-                                    );
+                    }
+
+                    let no_quota = p.buckets.is_empty();
+                    let message = p.error_message.as_deref().filter(|msg| !msg.is_empty())
+                        .or_else(|| no_quota.then(|| i18n::pick("No quota data", "Kota verisi yok")));
+                    if let Some(mut message) = message {
+                        if y + 20.0 > body_top && y < body_bottom {
+                            let mut text_right = w - 16.0;
+                            if p.provider_id == "claude" && matches!(p.status_code.as_str(), "expired" | "noauth") {
+                                let label = if st.claude_login_running {
+                                    i18n::pick("Signing in…", "Giriş bekleniyor…")
+                                } else {
+                                    i18n::pick("Sign in", "Giriş yap")
+                                };
+                                if st.claude_login_failed {
+                                    message = i18n::pick("Claude Code sign-in did not complete.", "Claude Code girişi tamamlanmadı.");
                                 }
-                                y += 22.0;
+                                let button_w = c.measure_text_width(label, 10.5, true) + 14.0;
+                                let button_x = w - 16.0 - button_w;
+                                let hover = !st.claude_login_running && hover_idx == Some(hits.len());
+                                c.fill_round_rect(button_x, y, button_w, 20.0, 6.0, if hover { th.surface_hover } else { th.surface });
+                                c.draw_text(label, button_x, y, button_w, 20.0, 10.5, true, th.text, Align::Center);
+                                if !st.claude_login_running {
+                                    let hit_top = y.max(body_top);
+                                    hits.push(HitBox {
+                                        x: button_x,
+                                        y: hit_top,
+                                        w: button_w,
+                                        h: (y + 20.0).min(body_bottom) - hit_top,
+                                        action: HitAction::ClaudeLogin,
+                                    });
+                                }
+                                text_right = button_x - 8.0;
                             }
+                            let (text_x, color) = if no_quota {
+                                (18.0, th.muted)
+                            } else {
+                                c.draw_icon_warning(24.0, y + 9.0, th.amber);
+                                (34.0, th.amber)
+                            };
+                            c.draw_text(message, text_x, y, text_right - text_x, 20.0, 10.5, false, color, Align::Left);
                         }
+                        y += if no_quota { 28.0 } else { 22.0 };
                     }
 
                     if let Some(extra) = &p.extra_summary {
@@ -1144,6 +1211,20 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                 }
             }
 
+            if let Some((line, header_y)) = reaction_bubble {
+                let bubble_w = (c.measure_text_width(line, 12.0, true) + 28.0).min(w - 32.0);
+                let bubble_h = 28.0;
+                let below = header_y + 31.0;
+                let bubble_y = if below + bubble_h <= body_bottom - 4.0 {
+                    below.max(body_top + 4.0)
+                } else {
+                    (header_y - bubble_h - 2.0).max(body_top + 4.0)
+                };
+                c.fill_round_rect(16.0, bubble_y, bubble_w, bubble_h, 7.0, th.surface_hover);
+                c.stroke_round_rect(16.0, bubble_y, bubble_w, bubble_h, 7.0, th.accent, 1.0);
+                c.draw_text(line, 30.0, bubble_y, bubble_w - 28.0, bubble_h, 12.0, true, th.text, Align::Left);
+            }
+
             // ---------------- HEADER (painted over scrolled body) ----------------
             c.fill_rect(0.0, 0.0, w, HEADER_H, th.bg);
             c.draw_line(0.0, HEADER_H - 0.5, w, HEADER_H - 0.5, th.border_subtle, 1.0);
@@ -1328,6 +1409,21 @@ unsafe extern "system" fn flyout_wnd_proc(
             paint_flyout(hwnd);
             0
         }
+        WM_SHOWWINDOW if wparam == 0 => {
+            KillTimer(hwnd, TIMER_REACTION);
+            state().lock().unwrap_or_else(|e| e.into_inner()).reaction = None;
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CLAUDE_LOGIN_DONE => {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            st.claude_login_running = false;
+            st.claude_login_failed = wparam == 0;
+            let main_hwnd = st.main_hwnd as HWND;
+            drop(st);
+            PostMessageW(main_hwnd, WM_APP_ACTION, ACT_RECHECK_AUTH, 0);
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
         WM_ACTIVATE => {
             let low = (wparam & 0xFFFF) as u32;
             if low == WA_INACTIVE {
@@ -1430,6 +1526,36 @@ unsafe extern "system" fn flyout_wnd_proc(
                     HitAction::Quit => {
                         PostMessageW(main_hwnd, WM_APP_ACTION, ACT_QUIT, 0);
                     }
+                    HitAction::React(pid) => {
+                        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                        let next = st.next_reaction.entry(pid.clone()).or_default();
+                        let line_index = *next;
+                        *next = (line_index + 1) % reactions::COUNT;
+                        st.reaction = Some(Reaction {
+                            provider_id: pid,
+                            line_index,
+                            started: Instant::now(),
+                        });
+                        drop(st);
+                        SetTimer(hwnd, TIMER_REACTION, 16, None);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                    HitAction::ClaudeLogin => {
+                        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                        if !st.claude_login_running {
+                            st.claude_login_running = true;
+                            st.claude_login_failed = false;
+                            let window = hwnd as usize;
+                            std::thread::spawn(move || {
+                                let signed_in = providers::launch_claude_login()
+                                    .and_then(|mut child| child.wait())
+                                    .is_ok_and(|status| status.success());
+                                PostMessageW(window as HWND, WM_CLAUDE_LOGIN_DONE, signed_in as WPARAM, 0);
+                            });
+                        }
+                        drop(st);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
                     HitAction::ToggleExpand(pid) => {
                         {
                             let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
@@ -1491,6 +1617,19 @@ unsafe extern "system" fn flyout_wnd_proc(
                 KillTimer(hwnd, TIMER_COPIED);
                 let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
                 st.copied_provider = None;
+                drop(st);
+                InvalidateRect(hwnd, ptr::null(), 0);
+            } else if wparam == TIMER_REACTION {
+                let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                let elapsed = st.reaction.as_ref().map_or(REACTION_MS, |r| {
+                    r.started.elapsed().as_millis().min(REACTION_MS as u128) as u64
+                });
+                if elapsed == REACTION_MS {
+                    KillTimer(hwnd, TIMER_REACTION);
+                    st.reaction = None;
+                } else if elapsed >= SHAKE_MS {
+                    SetTimer(hwnd, TIMER_REACTION, (REACTION_MS - elapsed) as u32, None);
+                }
                 drop(st);
                 InvalidateRect(hwnd, ptr::null(), 0);
             }

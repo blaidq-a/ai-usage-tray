@@ -5,12 +5,13 @@ mod gfx;
 mod i18n;
 mod models;
 mod providers;
+mod reactions;
 mod scanner;
 mod settings_ui;
 mod winhttp;
 
 use crate::flyout::{
-    ACT_OPEN_PROVIDERS, ACT_OPEN_SETTINGS, ACT_QUIT, ACT_REFRESH, ACT_TOGGLE_AG_CLAUDE,
+    ACT_OPEN_PROVIDERS, ACT_OPEN_SETTINGS, ACT_QUIT, ACT_RECHECK_AUTH, ACT_REFRESH, ACT_TOGGLE_AG_CLAUDE,
     ACT_TOGGLE_AG_GEMINI, ACT_TOGGLE_COMPACT, WM_APP_ACTION,
 };
 use crate::gfx::to_wide;
@@ -18,6 +19,7 @@ use crate::models::{load_settings, save_settings, AppSettings, ProviderUsage};
 use crate::settings_ui::WM_APP_SETTINGS_CHANGED;
 use std::collections::{HashMap, HashSet};
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -34,7 +36,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON,
     MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RIGHTBUTTON, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
     WNDCLASSW,
@@ -48,6 +50,9 @@ extern "system" {
 const WM_TRAYICON: u32 = 0x8000 + 1;
 const WM_REFRESH_DONE: u32 = 0x8000 + 2;
 
+/// Broadcast by Explorer when the taskbar is (re)created; tray icons must be re-added.
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
 const HOTKEY_ID: i32 = 101;
 const TIMER_REFRESH: usize = 1;
 const TIMER_TICK: usize = 2;
@@ -60,11 +65,41 @@ const MENU_COMPACT: usize = 1005;
 const MENU_SETTINGS: usize = 1006;
 const MENU_QUIT: usize = 1007;
 
+unsafe fn show_save_error(hwnd: HWND, error: &std::io::Error) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+    let message = format!("{}\n{}", i18n::pick("Settings could not be saved.", "Ayarlar kaydedilemedi."), error);
+    MessageBoxW(hwnd, to_wide(&message).as_ptr(), to_wide("AI Usage Tray").as_ptr(), MB_ICONERROR);
+}
+
+#[derive(Default)]
+struct RefreshState {
+    running: bool,
+    pending: bool,
+}
+
+impl RefreshState {
+    fn request(&mut self, settings_changed: bool) -> bool {
+        if self.running {
+            self.pending |= settings_changed;
+            return false;
+        }
+        self.running = true;
+        true
+    }
+
+    fn finish(&mut self) -> bool {
+        self.running = false;
+        std::mem::take(&mut self.pending)
+    }
+}
+
 struct AppState {
     hwnd: usize,
     settings: AppSettings,
     results: Vec<ProviderUsage>,
-    is_refreshing: bool,
+    refresh: RefreshState,
+    completed: Option<Vec<ProviderUsage>>,
+    claude_credentials_modified: Option<std::time::SystemTime>,
     tray_hicon: usize,
     alerted_low: HashSet<String>,
     last_rem: HashMap<String, f64>,
@@ -78,7 +113,9 @@ fn app() -> &'static Mutex<AppState> {
             hwnd: 0,
             settings: AppSettings::default(),
             results: Vec::new(),
-            is_refreshing: false,
+            refresh: RefreshState::default(),
+            completed: None,
+            claude_credentials_modified: None,
             tray_hicon: 0,
             alerted_low: HashSet::new(),
             last_rem: HashMap::new(),
@@ -168,13 +205,12 @@ unsafe fn apply_hotkey_and_timer(hwnd: HWND, settings: &AppSettings) {
     SetTimer(hwnd, TIMER_REFRESH, ms, None);
 }
 
-fn trigger_refresh(hwnd: HWND) {
+fn trigger_refresh(hwnd: HWND, settings_changed: bool) {
     let (settings_clone, results_clone) = {
         let mut st = app().lock().unwrap_or_else(|e| e.into_inner());
-        if st.is_refreshing {
+        if !st.refresh.request(settings_changed) {
             return;
         }
-        st.is_refreshing = true;
         (st.settings.clone(), st.results.clone())
     };
     flyout::update_data(&settings_clone, &results_clone, true);
@@ -184,8 +220,7 @@ fn trigger_refresh(hwnd: HWND) {
         let fresh = providers::fetch_all_enabled(&settings_clone);
         {
             let mut st = app().lock().unwrap_or_else(|e| e.into_inner());
-            st.results = fresh;
-            st.is_refreshing = false;
+            st.completed = Some(fresh);
         }
         unsafe {
             PostMessageW(hwnd_num as HWND, WM_REFRESH_DONE, 0, 0);
@@ -207,7 +242,9 @@ fn check_notifications(hwnd: HWND) {
                 if !b.is_available {
                     continue;
                 }
-                let key = format!("{}:{}:{}", p.provider_id, b.group_key, b.short_label);
+                // Include the title: several Gemini buckets share the same short_label ("FLS"),
+                // which made their values overwrite each other and fire bogus reset alerts.
+                let key = format!("{}:{}:{}:{}", p.provider_id, b.group_key, b.short_label, b.title);
                 let rem = b.remaining_pct();
                 let prev = st.last_rem.insert(key.clone(), rem);
 
@@ -289,7 +326,12 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
 unsafe fn handle_action(hwnd: HWND, act: usize) {
     match act {
-        ACT_REFRESH => trigger_refresh(hwnd),
+        ACT_REFRESH => trigger_refresh(hwnd, false),
+        ACT_RECHECK_AUTH => {
+            app().lock().unwrap_or_else(|e| e.into_inner()).claude_credentials_modified =
+                providers::claude_credentials_modified();
+            trigger_refresh(hwnd, true);
+        }
         ACT_OPEN_SETTINGS => {
             let (s, r) = {
                 let st = app().lock().unwrap_or_else(|e| e.into_inner());
@@ -304,41 +346,39 @@ unsafe fn handle_action(hwnd: HWND, act: usize) {
             };
             settings_ui::open_settings(hwnd, &s, &r, 1);
         }
-        ACT_TOGGLE_COMPACT => {
-            let (s, r, refr) = {
+        ACT_TOGGLE_COMPACT | ACT_TOGGLE_AG_GEMINI | ACT_TOGGLE_AG_CLAUDE => {
+            let (s, r, refreshing) = {
                 let mut st = app().lock().unwrap_or_else(|e| e.into_inner());
-                st.settings.compact_mode = !st.settings.compact_mode;
-                save_settings(&st.settings);
-                (st.settings.clone(), st.results.clone(), st.is_refreshing)
-            };
-            flyout::update_data(&s, &r, refr);
-            settings_ui::sync_from_main(&s, &r);
-        }
-        ACT_TOGGLE_AG_GEMINI => {
-            let (s, r) = {
-                let mut st = app().lock().unwrap_or_else(|e| e.into_inner());
-                st.settings.antigravity_show_gemini = !st.settings.antigravity_show_gemini;
-                if !st.settings.antigravity_show_gemini && !st.settings.antigravity_show_claude_gpt {
-                    st.settings.antigravity_show_claude_gpt = true;
+                let mut next = st.settings.clone();
+                match act {
+                    ACT_TOGGLE_COMPACT => next.compact_mode = !next.compact_mode,
+                    ACT_TOGGLE_AG_GEMINI => {
+                        next.antigravity_show_gemini = !next.antigravity_show_gemini;
+                        if !next.antigravity_show_gemini {
+                            next.antigravity_show_claude_gpt = true;
+                        }
+                    }
+                    _ => {
+                        next.antigravity_show_claude_gpt = !next.antigravity_show_claude_gpt;
+                        if !next.antigravity_show_claude_gpt {
+                            next.antigravity_show_gemini = true;
+                        }
+                    }
                 }
-                save_settings(&st.settings);
-                (st.settings.clone(), st.results.clone())
-            };
-            settings_ui::sync_from_main(&s, &r);
-            trigger_refresh(hwnd);
-        }
-        ACT_TOGGLE_AG_CLAUDE => {
-            let (s, r) = {
-                let mut st = app().lock().unwrap_or_else(|e| e.into_inner());
-                st.settings.antigravity_show_claude_gpt = !st.settings.antigravity_show_claude_gpt;
-                if !st.settings.antigravity_show_gemini && !st.settings.antigravity_show_claude_gpt {
-                    st.settings.antigravity_show_gemini = true;
+                if let Err(err) = save_settings(&next) {
+                    drop(st);
+                    show_save_error(hwnd, &err);
+                    return;
                 }
-                save_settings(&st.settings);
-                (st.settings.clone(), st.results.clone())
+                st.settings = next.clone();
+                (next, st.results.clone(), st.refresh.running)
             };
             settings_ui::sync_from_main(&s, &r);
-            trigger_refresh(hwnd);
+            if act == ACT_TOGGLE_COMPACT {
+                flyout::update_data(&s, &r, refreshing);
+            } else {
+                trigger_refresh(hwnd, true);
+            }
         }
         ACT_QUIT => {
             PostQuitMessage(0);
@@ -391,36 +431,58 @@ unsafe extern "system" fn main_wnd_proc(
             let (r, refr) = {
                 let mut st = app().lock().unwrap_or_else(|e| e.into_inner());
                 st.settings = fresh.clone();
-                (st.results.clone(), st.is_refreshing)
+                (st.results.clone(), st.refresh.running)
             };
             apply_hotkey_and_timer(hwnd, &fresh);
             update_tray_icon(hwnd, false);
             flyout::update_data(&fresh, &r, refr);
             if wparam != 0 {
-                trigger_refresh(hwnd);
+                trigger_refresh(hwnd, true);
             }
             0
         }
         WM_REFRESH_DONE => {
             let (s, r) = {
-                let st = app().lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = app().lock().unwrap_or_else(|e| e.into_inner());
+                let Some(result) = st.completed.take() else { return 0 };
+                if st.refresh.finish() {
+                    drop(st);
+                    trigger_refresh(hwnd, false);
+                    return 0;
+                }
+                st.results = result;
                 (st.settings.clone(), st.results.clone())
             };
             update_tray_icon(hwnd, false);
             flyout::update_data(&s, &r, false);
-            settings_ui::sync_from_main(&s, &r);
+            // Results only: the settings window owns its settings and saves them itself. Pushing
+            // our copy here could revert a change whose WM_APP_SETTINGS_CHANGED is still queued.
+            settings_ui::sync_results_from_main(&r);
             check_notifications(hwnd);
             0
         }
         WM_TIMER => {
             if wparam == TIMER_REFRESH {
-                trigger_refresh(hwnd);
+                trigger_refresh(hwnd, false);
             } else if wparam == TIMER_TICK {
-                let (s, r, refr) = {
-                    let st = app().lock().unwrap_or_else(|e| e.into_inner());
-                    (st.settings.clone(), st.results.clone(), st.is_refreshing)
+                // Fallback: if the worker's WM_REFRESH_DONE post was lost (e.g. full queue),
+                // consume the pending result here so `refresh.running` cannot get stuck.
+                let pending_result = app().lock().unwrap_or_else(|e| e.into_inner()).completed.is_some();
+                if pending_result {
+                    main_wnd_proc(hwnd, WM_REFRESH_DONE, 0, 0);
+                }
+                let (s, r, refr, claude_changed) = {
+                    let mut st = app().lock().unwrap_or_else(|e| e.into_inner());
+                    let claude_enabled = st.settings.providers.iter().any(|p| p.id == "claude" && p.enabled);
+                    let modified = claude_enabled.then(providers::claude_credentials_modified).flatten();
+                    let changed = modified != st.claude_credentials_modified;
+                    st.claude_credentials_modified = modified;
+                    (st.settings.clone(), st.results.clone(), st.refresh.running, claude_enabled && changed)
                 };
                 flyout::update_data(&s, &r, refr);
+                if claude_changed {
+                    trigger_refresh(hwnd, true);
+                }
             }
             0
         }
@@ -428,7 +490,14 @@ unsafe extern "system" fn main_wnd_proc(
             PostQuitMessage(0);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+            if taskbar_created != 0 && msg == taskbar_created {
+                update_tray_icon(hwnd, true);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 
@@ -462,6 +531,10 @@ fn main() {
             lpszClassName: cls.as_ptr(),
         };
         RegisterClassW(&wc);
+        WM_TASKBAR_CREATED.store(
+            RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()),
+            Ordering::Relaxed,
+        );
 
         let hwnd = CreateWindowExW(
             0,
@@ -482,13 +555,14 @@ fn main() {
             let mut st = app().lock().unwrap_or_else(|e| e.into_inner());
             st.hwnd = hwnd as usize;
             st.settings = settings.clone();
+            st.claude_credentials_modified = providers::claude_credentials_modified();
         }
 
         flyout::init_flyout(hwnd, &settings);
         update_tray_icon(hwnd, true);
         apply_hotkey_and_timer(hwnd, &settings);
         SetTimer(hwnd, TIMER_TICK, 30_000, None);
-        trigger_refresh(hwnd);
+        trigger_refresh(hwnd, false);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -512,5 +586,23 @@ fn main() {
             DestroyIcon(old_icon);
         }
         gfx::shutdown_gdiplus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RefreshState;
+
+    #[test]
+    fn provider_changes_during_refresh_require_one_new_fetch() {
+        let mut refresh = RefreshState::default();
+        assert!(refresh.request(false));
+        assert!(!refresh.request(true));
+        assert!(!refresh.request(true));
+        assert!(!refresh.request(false));
+        assert!(refresh.finish());
+        assert!(refresh.request(false));
+        assert!(!refresh.request(false));
+        assert!(!refresh.finish());
     }
 }

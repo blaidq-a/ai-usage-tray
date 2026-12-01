@@ -8,19 +8,28 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use std::ffi::c_void;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, RECT,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
+    CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
     STARTF_USESTDHANDLES, STARTUPINFOW,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsWindowVisible, GWL_STYLE,
+};
+
+const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 #[repr(C)]
 struct SecAttr {
@@ -135,11 +144,55 @@ fn ensure_hidden_desktop() -> bool {
     h != 0
 }
 
-/// Returns true when the user is in an exclusive Direct3D fullscreen game (QUNS_RUNNING_D3D_FULL_SCREEN = 3).
+/// Returns true when the user is in an exclusive Direct3D fullscreen OR borderless-windowed
+/// fullscreen game/app, so background CLI polling never interrupts gameplay.
 pub fn is_fullscreen_game_active() -> bool {
     unsafe {
         let mut state: i32 = 0;
-        SHQueryUserNotificationState(&mut state) == 0 && state == 3
+        if SHQueryUserNotificationState(&mut state) == 0 && (state == 2 || state == 3) {
+            return true;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_null() || IsWindowVisible(fg) == 0 {
+            return false;
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(fg, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        if cls_len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+            if matches!(
+                cls.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
+            ) {
+                return false;
+            }
+        }
+        // A normal maximized window (has a caption bar) covers the whole monitor when the
+        // taskbar is auto-hidden; that is not a fullscreen game. Borderless/exclusive
+        // fullscreen windows have no WS_CAPTION.
+        const WS_CAPTION: u32 = 0x00C0_0000;
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        if style & WS_CAPTION == WS_CAPTION {
+            return false;
+        }
+        let mut wr: RECT = std::mem::zeroed();
+        if GetWindowRect(fg, &mut wr) == 0 {
+            return false;
+        }
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() {
+            return false;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        wr.left <= m.left + 2
+            && wr.top <= m.top + 2
+            && wr.right >= m.right - 2
+            && wr.bottom >= m.bottom - 2
     }
 }
 
@@ -174,20 +227,46 @@ fn quote_win_arg(arg: &str) -> String {
     out
 }
 
+#[derive(Default)]
 struct ClaudeBackoffCache {
+    account: Option<u64>,
     last_good: Option<ProviderUsage>,
     retry_after_utc: Option<DateTime<Utc>>,
+}
+
+impl ClaudeBackoffCache {
+    fn select_account(&mut self, account: Option<u64>) {
+        if self.account != account {
+            *self = Self { account, ..Self::default() };
+        }
+    }
+
+    fn with_cached_quota(&self, mut usage: ProviderUsage) -> ProviderUsage {
+        let Some(last_good) = &self.last_good else { return usage };
+        if last_good.buckets.is_empty() {
+            return usage;
+        }
+        usage.buckets = last_good.buckets.clone();
+        for bucket in &mut usage.buckets {
+            bucket.is_available = false;
+            bucket.resets_at_utc = None;
+        }
+        usage.plan_tag = usage.plan_tag.or_else(|| last_good.plan_tag.clone());
+        usage.last_updated_utc = last_good.last_updated_utc;
+        if usage.status_code != "expired" {
+            usage.status_code = "cache".to_string();
+        }
+        if let Some(message) = &mut usage.error_message {
+            *message = format!("{} · {message}", i18n::pick("Last known", "Son veri"));
+        }
+        usage
+    }
 }
 
 static CLAUDE_CACHE: OnceLock<Mutex<ClaudeBackoffCache>> = OnceLock::new();
 
 fn claude_cache() -> &'static Mutex<ClaudeBackoffCache> {
-    CLAUDE_CACHE.get_or_init(|| {
-        Mutex::new(ClaudeBackoffCache {
-            last_good: None,
-            retry_after_utc: None,
-        })
-    })
+    CLAUDE_CACHE.get_or_init(|| Mutex::new(ClaudeBackoffCache::default()))
 }
 
 pub fn provider_display_name(id: &str) -> &'static str {
@@ -258,17 +337,26 @@ pub fn open_https_url(url: &str) {
         .spawn();
 }
 
+pub fn launch_claude_login() -> std::io::Result<Child> {
+    Command::new("cmd.exe")
+        .args(["/D", "/C", "claude auth login"])
+        .current_dir(user_home())
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+}
+
 pub fn launch_cli_login(id: &str) {
     match id {
         "claude" => {
-            let _ = Command::new("cmd")
-                .args(["/K", "claude login"])
-                .spawn();
+            let _ = launch_claude_login();
         }
         "antigravity" => {
             if let Some(agy) = find_agy_exe() {
+                // raw_arg: std's quoting would turn the inner quotes into \" which cmd.exe
+                // doesn't understand, breaking paths with spaces.
                 let _ = Command::new("cmd")
-                    .args(["/K", &format!("\"{}\" login", agy.display())])
+                    .arg("/K")
+                    .raw_arg(format!("\"\"{}\" login\"", agy.display()))
                     .spawn();
             } else {
                 open_https_url("https://antigravity.google");
@@ -319,6 +407,13 @@ fn run_silent_cli(exe: &str, args: &[&str], timeout_secs: u64) -> Result<(i32, S
             b_inherit_handle: 1,
         };
 
+        // Providers are fetched in parallel. Our pipe write ends are inheritable, so without this
+        // lock another thread's CreateProcessW (bInheritHandles=TRUE) could leak them into an
+        // unrelated child, delaying our EOF until that child exits. Held only until the
+        // inheritable handles are closed below — not while waiting for the process.
+        static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         let mut out_rd: HANDLE = ptr::null_mut();
         let mut out_wr: HANDLE = ptr::null_mut();
         let mut err_rd: HANDLE = ptr::null_mut();
@@ -364,7 +459,7 @@ fn run_silent_cli(exe: &str, args: &[&str], timeout_secs: u64) -> Result<(i32, S
             ptr::null(),
             ptr::null(),
             1, // bInheritHandles = TRUE
-            CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            DETACHED_PROCESS | CREATE_SUSPENDED,
             ptr::null(),
             cwd_w.as_ptr(),
             &si,
@@ -377,6 +472,7 @@ fn run_silent_cli(exe: &str, args: &[&str], timeout_secs: u64) -> Result<(i32, S
         if nul_h != INVALID_HANDLE_VALUE && !nul_h.is_null() {
             CloseHandle(nul_h);
         }
+        drop(spawn_guard);
 
         if created == 0 {
             CloseHandle(out_rd);
@@ -384,11 +480,13 @@ fn run_silent_cli(exe: &str, args: &[&str], timeout_secs: u64) -> Result<(i32, S
             return Err("CreateProcessW failed".to_string());
         }
 
-        // Attach to a Job Object with KILL_ON_JOB_CLOSE so bg-updater children cannot outlive the call
+        // Attach to a Job Object with KILL_ON_JOB_CLOSE | ACTIVE_PROCESS (limit=1) so the kernel
+        // physically blocks agy.exe from spawning ANY child processes (--bg-updater, --version, conhost.exe).
         let h_job = CreateJobObjectW(ptr::null(), ptr::null());
         if !h_job.is_null() {
             let mut info: JobExtendedLimitInfo = std::mem::zeroed();
-            info.basic.limit_flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            info.basic.limit_flags = 0x2000 | 0x0008; // KILL_ON_JOB_CLOSE | ACTIVE_PROCESS
+            info.basic.active_process_limit = 1;
             let _ = SetInformationJobObject(
                 h_job,
                 9, // JobObjectExtendedLimitInformation
@@ -508,7 +606,79 @@ fn parse_claude_plan(sub: &str, tier: &str) -> Option<String> {
     }
 }
 
+struct ClaudeCredentials {
+    token: String,
+    expires_at_ms: Option<i64>,
+    account: u64,
+    plan: Option<String>,
+}
+
+impl ClaudeCredentials {
+    fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        let raw = fs::read_to_string(path)?;
+        let json: Value = serde_json::from_str(&raw)?;
+        let oauth = json.get("claudeAiOauth").unwrap_or(&json);
+        let field = |key| oauth.get(key).and_then(Value::as_str).unwrap_or("").trim();
+        let token = field("accessToken");
+        if token.is_empty() {
+            return Ok(None);
+        }
+        let account = field("accountUuid");
+        let mut hasher = DefaultHasher::new();
+        if account.is_empty() {
+            token.hash(&mut hasher);
+        } else {
+            (account, field("organizationUuid")).hash(&mut hasher);
+        }
+        Ok(Some(Self {
+            token: token.to_string(),
+            expires_at_ms: oauth.get("expiresAt").and_then(Value::as_i64).filter(|ms| *ms > 0),
+            account: hasher.finish(),
+            plan: parse_claude_plan(field("subscriptionType"), field("rateLimitTier")),
+        }))
+    }
+
+    fn quota(&self) -> Result<Option<crate::winhttp::HttpResponse>, String> {
+        if self.expires_at_ms.is_some_and(|ms| ms <= Utc::now().timestamp_millis()) {
+            return Ok(None);
+        }
+        let auth_header = format!("Bearer {}", self.token);
+        https_request(
+            "GET",
+            "api.anthropic.com",
+            "/api/oauth/usage",
+            &[
+                ("Authorization", &auth_header),
+                ("anthropic-beta", "oauth-2025-04-20"),
+                ("Accept", "application/json"),
+            ],
+            None,
+            12000,
+        ).map(Some)
+    }
+}
+
 fn fetch_claude(settings: &AppSettings) -> ProviderUsage {
+    let mut usage = fetch_claude_quota();
+    if settings.show_local_stats {
+        usage.local_stats = Some(scanner::scan_claude_usage(7));
+    }
+    usage
+}
+
+fn claude_credentials_path() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_home().join(".claude"))
+        .join(".credentials.json")
+}
+
+pub fn claude_credentials_modified() -> Option<std::time::SystemTime> {
+    fs::metadata(claude_credentials_path()).ok()?.modified().ok()
+}
+
+fn fetch_claude_quota() -> ProviderUsage {
     let mut u = ProviderUsage {
         provider_id: "claude".to_string(),
         provider_name: "Claude".to_string(),
@@ -516,94 +686,50 @@ fn fetch_claude(settings: &AppSettings) -> ProviderUsage {
         ..Default::default()
     };
 
-    let cred_path = user_home().join(".claude").join(".credentials.json");
-    if !cred_path.exists() {
-        u.status_code = "noauth".to_string();
-        u.error_message = Some(
-            i18n::pick(
-                "Sign in with 'claude login' to track Claude quota.",
-                "Claude kotasını görmek için 'claude login' ile giriş yap.",
-            )
-            .to_string(),
-        );
-        return u;
-    }
+    let cred_path = claude_credentials_path();
+    // Settings' connection test can run alongside the app-wide refresh.
+    let mut cache = claude_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let read_credentials = || ClaudeCredentials::read(&cred_path).or_else(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound { Ok(None) } else { Err(e) }
+    });
+    let mut credentials = match read_credentials() {
+        Ok(Some(credentials)) => credentials,
+        Ok(None) => {
+            cache.select_account(None);
+            u.status_code = "noauth".to_string();
+            u.error_message = Some(i18n::pick("Sign in to see Claude quota.", "Kota için Claude Code'a giriş yap.").to_string());
+            return u;
+        }
+        Err(_) => {
+            u.status_code = "error".to_string();
+            u.error_message = Some(i18n::pick("Claude session could not be read.", "Claude oturumu okunamadı.").to_string());
+            return cache.with_cached_quota(u);
+        }
+    };
     u.is_detected_locally = true;
-
-    let raw = match fs::read_to_string(&cred_path) {
-        Ok(s) => s,
-        Err(_) => {
-            u.status_code = "error".to_string();
-            return u;
-        }
-    };
-    let json: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(_) => {
-            u.status_code = "error".to_string();
-            return u;
-        }
-    };
-
-    let oauth = json.get("claudeAiOauth").unwrap_or(&json);
-    let token = oauth
-        .get("accessToken")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    if token.is_empty() {
-        u.status_code = "noauth".to_string();
-        return u;
+    cache.select_account(Some(credentials.account));
+    if cache.retry_after_utc.is_some_and(|retry_at| retry_at > Utc::now()) {
+        u.plan_tag = credentials.plan;
+        u.status_code = "ratelimit".to_string();
+        u.error_message = Some(i18n::pick("Rate limited. Waiting to retry.", "Hız sınırı. Tekrar denenecek.").to_string());
+        return cache.with_cached_quota(u);
     }
 
-    let sub = oauth
-        .get("subscriptionType")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let tier = oauth
-        .get("rateLimitTier")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    u.plan_tag = parse_claude_plan(sub, tier);
-
-    // Check 429 backoff window
-    {
-        let cache = claude_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(retry_at) = cache.retry_after_utc {
-            let rem_secs = (retry_at - Utc::now()).num_seconds();
-            if rem_secs > 0 {
-                if let Some(mut cached) = cache.last_good.clone() {
-                    cached.status_code = "cache".to_string();
-                    cached.error_message = Some(if i18n::is_tr() {
-                        format!("Hız sınırı — {}sn sonra tekrar denenecek.", rem_secs)
-                    } else {
-                        format!("Rate limited — retrying in {}s.", rem_secs)
-                    });
-                    if settings.show_local_stats {
-                        cached.local_stats = Some(scanner::scan_claude_usage(7));
-                    }
-                    return cached;
-                }
+    let mut resp = credentials.quota();
+    if resp.as_ref().is_ok_and(|r| r.as_ref().is_none_or(|r| matches!(r.status, 401 | 403))) {
+        if let Ok(Some(new)) = read_credentials() {
+            if new.token != credentials.token || new.expires_at_ms != credentials.expires_at_ms {
+                // Claude Code may have refreshed its own credentials during the request.
+                credentials = new;
+                cache.select_account(Some(credentials.account));
+                resp = credentials.quota();
             }
         }
     }
-
-    let auth_header = format!("Bearer {}", token);
-    let resp = https_request(
-        "GET",
-        "api.anthropic.com",
-        "/api/oauth/usage",
-        &[
-            ("Authorization", &auth_header),
-            ("anthropic-beta", "oauth-2025-04-20"),
-            ("Accept", "application/json"),
-        ],
-        None,
-        12000,
-    );
+    u.plan_tag = credentials.plan;
 
     match resp {
-        Ok(r) if r.status == 200 => {
+        Ok(Some(r)) if r.status == 200 => {
             if let Ok(v) = serde_json::from_str::<Value>(&r.body) {
                 let defs = [
                     ("five_hour", "5H", "5-hour window", 5.0),
@@ -647,34 +773,23 @@ fn fetch_claude(settings: &AppSettings) -> ProviderUsage {
                         }
                     }
                 }
-                u.is_connected = true;
-                u.status_code = "live".to_string();
-                u.last_updated_utc = Some(Utc::now());
-                let mut cache = claude_cache().lock().unwrap_or_else(|e| e.into_inner());
-                cache.last_good = Some(u.clone());
                 cache.retry_after_utc = None;
+                if u.buckets.is_empty() {
+                    u.status_code = "nodata".to_string();
+                    u.error_message = Some(i18n::pick("Claude did not return quota data.", "Claude kota verisi göndermedi.").to_string());
+                } else {
+                    u.is_connected = true;
+                    u.status_code = "live".to_string();
+                    u.last_updated_utc = Some(Utc::now());
+                    cache.last_good = Some(u.clone());
+                }
             } else {
                 u.status_code = "error".to_string();
                 u.error_message = Some("Invalid JSON response".to_string());
             }
         }
-        Ok(r) if r.status == 429 => {
-            let mut cache = claude_cache().lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Some(r)) if r.status == 429 => {
             cache.retry_after_utc = Some(Utc::now() + Duration::seconds(180));
-            if let Some(mut cached) = cache.last_good.clone() {
-                cached.status_code = "cache".to_string();
-                cached.error_message = Some(
-                    i18n::pick(
-                        "Rate limited — retrying in 3m.",
-                        "Hız sınırı — 3dk sonra tekrar denenecek.",
-                    )
-                    .to_string(),
-                );
-                if settings.show_local_stats {
-                    cached.local_stats = Some(scanner::scan_claude_usage(7));
-                }
-                return cached;
-            }
             u.status_code = "ratelimit".to_string();
             u.error_message = Some(
                 i18n::pick(
@@ -684,38 +799,35 @@ fn fetch_claude(settings: &AppSettings) -> ProviderUsage {
                 .to_string(),
             );
         }
-        Ok(r) if r.status == 401 || r.status == 403 => {
+        Ok(None) | Ok(Some(crate::winhttp::HttpResponse { status: 401, .. })) => {
             u.status_code = "expired".to_string();
             u.error_message = Some(
                 i18n::pick(
-                    "Session expired. Run 'claude login' to refresh.",
-                    "Oturum süresi doldu. Yenilemek için 'claude login' çalıştır.",
+                    "Renew the Claude Code session.",
+                    "Claude Code oturumunu yenile.",
                 )
                 .to_string(),
             );
         }
-        Ok(r) => {
+        Ok(Some(r)) if r.status == 403 => {
+            u.status_code = "error".to_string();
+            u.error_message = Some(i18n::pick("Claude denied quota access (403).", "Claude kota erişimini reddetti (403).").to_string());
+        }
+        Ok(Some(r)) => {
             u.status_code = "error".to_string();
             u.error_message = Some(format!("HTTP {}", r.status));
         }
         Err(e) => {
-            let cache = claude_cache().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mut cached) = cache.last_good.clone() {
-                cached.status_code = "cache".to_string();
-                if settings.show_local_stats {
-                    cached.local_stats = Some(scanner::scan_claude_usage(7));
-                }
-                return cached;
-            }
             u.status_code = "error".to_string();
             u.error_message = Some(e);
         }
     }
 
-    if settings.show_local_stats {
-        u.local_stats = Some(scanner::scan_claude_usage(7));
+    if u.is_connected {
+        u
+    } else {
+        cache.with_cached_quota(u)
     }
-    u
 }
 
 fn fetch_antigravity(settings: &AppSettings) -> ProviderUsage {
@@ -1015,13 +1127,17 @@ fn fetch_codex(settings: &AppSettings) -> ProviderUsage {
     u
 }
 
-fn fetch_gemini_cli() -> ProviderUsage {
+fn fetch_gemini_cli(settings: &AppSettings) -> ProviderUsage {
     let mut u = ProviderUsage {
         provider_id: "gemini".to_string(),
         provider_name: "Gemini CLI".to_string(),
         source_label: "Cloud Code API".to_string(),
         ..Default::default()
     };
+
+    if settings.show_local_stats {
+        u.local_stats = Some(scanner::scan_gemini_usage(7));
+    }
 
     let cred_path = user_home().join(".gemini").join("oauth_creds.json");
     if !cred_path.exists() {
@@ -1384,11 +1500,27 @@ fn fetch_openrouter(settings: &AppSettings) -> ProviderUsage {
 }
 
 pub fn fetch_single(id: &str, settings: &AppSettings) -> ProviderUsage {
+    let mut u = fetch_single_raw(id, settings);
+    // A 200 response with an unparsable/unexpected body leaves status_code empty, which the
+    // UI showed as a misleading "no data". Surface it as an error instead.
+    if u.status_code.is_empty() && !u.is_connected && u.buckets.is_empty() {
+        u.status_code = "error".to_string();
+        if u.error_message.is_none() {
+            u.error_message = Some(
+                i18n::pick("Unexpected response from server.", "Sunucudan beklenmeyen yanıt.")
+                    .to_string(),
+            );
+        }
+    }
+    u
+}
+
+fn fetch_single_raw(id: &str, settings: &AppSettings) -> ProviderUsage {
     match id {
         "claude" => fetch_claude(settings),
         "antigravity" => fetch_antigravity(settings),
         "codex" => fetch_codex(settings),
-        "gemini" => fetch_gemini_cli(),
+        "gemini" => fetch_gemini_cli(settings),
         "copilot" => fetch_copilot(settings),
         "cursor" => fetch_cursor(settings),
         "openrouter" => fetch_openrouter(settings),
@@ -1419,4 +1551,51 @@ pub fn fetch_all_enabled(settings: &AppSettings) -> Vec<ProviderUsage> {
             .filter_map(|h| h.join().ok())
             .collect()
     })
+}
+
+#[cfg(test)]
+mod claude_tests {
+    use super::*;
+
+    #[test]
+    fn expired_access_token_does_not_request_live_quota() {
+        let credentials = ClaudeCredentials {
+            token: "unused-test-token".to_string(),
+            expires_at_ms: Some(Utc::now().timestamp_millis() - 1000),
+            account: 1,
+            plan: None,
+        };
+        assert!(matches!(credentials.quota(), Ok(None)));
+    }
+
+    #[test]
+    fn cached_quota_is_visible_but_inactive_and_cleared_on_account_change() {
+        let reset = Utc::now() + Duration::hours(1);
+        let mut cache = ClaudeBackoffCache {
+            account: Some(1),
+            last_good: Some(ProviderUsage {
+                buckets: vec![UsageBucket {
+                    group_key: String::new(),
+                    short_label: "5H".to_string(),
+                    title: "5-hour window".to_string(),
+                    utilization_pct: 42.0,
+                    resets_at_utc: Some(reset),
+                    window_total_hours: 5.0,
+                    detail_text: None,
+                    is_available: true,
+                }],
+                ..Default::default()
+            }),
+            retry_after_utc: None,
+        };
+        let error = ProviderUsage { status_code: "expired".to_string(), ..Default::default() };
+        let cached = cache.with_cached_quota(error.clone());
+        assert_eq!(cached.status_code, "expired");
+        assert_eq!(cached.buckets[0].utilization_pct, 42.0);
+        assert_eq!(cached.buckets[0].resets_at_utc, None);
+        assert_eq!(cached.most_critical_remaining(), None);
+        assert_eq!(cache.last_good.as_ref().unwrap().buckets[0].resets_at_utc, Some(reset));
+        cache.select_account(Some(2));
+        assert!(cache.with_cached_quota(error).buckets.is_empty());
+    }
 }

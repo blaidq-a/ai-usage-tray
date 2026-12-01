@@ -21,8 +21,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, LoadCursorW, LoadIconW,
     PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowPos,
-    ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, IDC_ARROW, IDC_HAND, SWP_NOZORDER, SW_HIDE,
-    SW_SHOW, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, IDC_ARROW, IDC_HAND, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
     WM_PAINT, WNDCLASSW, WS_POPUP,
 };
 
@@ -103,14 +103,22 @@ fn sstate() -> &'static Mutex<SettingsState> {
     })
 }
 
+fn provider_status(result: &ProviderUsage) -> String {
+    result.error_message.clone().unwrap_or_else(|| i18n::status_display(&result.status_code))
+}
+
 pub fn sync_from_main(settings: &AppSettings, results: &[ProviderUsage]) {
+    sstate().lock().unwrap_or_else(|e| e.into_inner()).settings = settings.clone();
+    sync_results_from_main(results);
+}
+
+pub fn sync_results_from_main(results: &[ProviderUsage]) {
     let hwnd = {
         let mut st = sstate().lock().unwrap_or_else(|e| e.into_inner());
-        st.settings = settings.clone();
         for r in results {
             st.test_status.insert(
                 r.provider_id.clone(),
-                (r.status_code.clone(), i18n::status_display(&r.status_code)),
+                (r.status_code.clone(), provider_status(r)),
             );
         }
         st.hwnd as HWND
@@ -136,7 +144,7 @@ pub fn open_settings(
         for r in results {
             st.test_status.insert(
                 r.provider_id.clone(),
-                (r.status_code.clone(), i18n::status_display(&r.status_code)),
+                (r.status_code.clone(), provider_status(r)),
             );
         }
         st.hwnd as HWND
@@ -895,6 +903,22 @@ unsafe extern "system" fn settings_wnd_proc(
             paint_settings(hwnd);
             0
         }
+        WM_DPICHANGED => {
+            // Per-Monitor V2 does not resize top-level windows for us: apply the suggested
+            // rect so the content (drawn at the new scale) isn't clipped on mixed-DPI setups.
+            let r = &*(lparam as *const RECT);
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
         WM_CLOSE => {
             ShowWindow(hwnd, SW_HIDE);
             0
@@ -994,7 +1018,9 @@ unsafe extern "system" fn settings_wnd_proc(
                     let hwnd_num = hwnd as usize;
                     std::thread::spawn(move || {
                         let res = providers::fetch_single(&id, &s_clone);
-                        let label = if let Some(b) = res.primary_bucket() {
+                        let label = if res.error_message.is_some() {
+                            provider_status(&res)
+                        } else if let Some(b) = res.primary_bucket() {
                             format!(
                                 "{} ({:.0}%)",
                                 i18n::status_display(&res.status_code),
@@ -1013,16 +1039,14 @@ unsafe extern "system" fn settings_wnd_proc(
                 other => {
                     let mut st = sstate().lock().unwrap_or_else(|e| e.into_inner());
                     main_hwnd = st.main_hwnd as HWND;
+                    let previous = st.settings.clone();
                     match other {
                         SAction::SetLang(l) => {
                             st.settings.language = l.clone();
-                            i18n::set_language(&l);
                             changed = true;
                         }
                         SAction::SetTheme(t) => {
                             st.settings.theme_mode = t;
-                            let th = ThemeColors::for_mode(&st.settings.theme_mode);
-                            apply_win11_rounded_corners(hwnd, th.border_ref);
                             changed = true;
                         }
                         SAction::SetRefresh(m) => {
@@ -1137,7 +1161,19 @@ unsafe extern "system" fn settings_wnd_proc(
                         _ => {}
                     }
                     if changed {
-                        save_settings(&st.settings);
+                        if let Err(err) = save_settings(&st.settings) {
+                            st.settings = previous;
+                            drop(st);
+                            crate::show_save_error(hwnd, &err);
+                            return 0;
+                        }
+                        if previous.language != st.settings.language {
+                            i18n::set_language(&st.settings.language);
+                        }
+                        if previous.theme_mode != st.settings.theme_mode {
+                            let th = ThemeColors::for_mode(&st.settings.theme_mode);
+                            apply_win11_rounded_corners(hwnd, th.border_ref);
+                        }
                     }
                 }
             }

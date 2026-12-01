@@ -30,7 +30,9 @@ use windows_sys::Win32::Graphics::GdiPlus::{
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 
 const CF_UNICODETEXT: u32 = 13;
@@ -1060,10 +1062,15 @@ pub fn copy_to_clipboard(text: &str) {
         let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
         if !hmem.is_null() {
             let dst = GlobalLock(hmem) as *mut u16;
+            let mut owned_by_clipboard = false;
             if !dst.is_null() {
                 ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
                 GlobalUnlock(hmem);
-                SetClipboardData(CF_UNICODETEXT, hmem);
+                owned_by_clipboard = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+            }
+            if !owned_by_clipboard {
+                // The system only takes ownership on success; otherwise we must free it.
+                windows_sys::Win32::Foundation::GlobalFree(hmem);
             }
         }
         CloseClipboard();
@@ -1080,8 +1087,10 @@ pub fn read_clipboard() -> String {
         if !h.is_null() {
             let ptr = GlobalLock(h) as *const u16;
             if !ptr.is_null() {
+                // Never read past the allocation even if the data isn't NUL-terminated.
+                let max = (GlobalSize(h) / 2).min(8192);
                 let mut len = 0;
-                while *ptr.add(len) != 0 && len < 8192 {
+                while len < max && *ptr.add(len) != 0 {
                     len += 1;
                 }
                 let slice = std::slice::from_raw_parts(ptr, len);

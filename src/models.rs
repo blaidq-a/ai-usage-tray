@@ -2,7 +2,9 @@ use crate::i18n;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::ptr;
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB,
@@ -368,20 +370,42 @@ pub fn load_settings() -> AppSettings {
     s
 }
 
-pub fn save_settings(settings: &AppSettings) {
-    let dir = settings_dir();
-    let _ = fs::create_dir_all(&dir);
+pub fn save_settings(settings: &AppSettings) -> io::Result<()> {
+    fs::create_dir_all(settings_dir())?;
+    write_settings(&settings_file_path(), settings, protect_string)?;
+    set_startup_enabled(settings.start_with_windows);
+    Ok(())
+}
 
+fn write_settings(
+    path: &Path,
+    settings: &AppSettings,
+    protect: impl Fn(&str) -> io::Result<String>,
+) -> io::Result<()> {
     let mut to_save = settings.clone();
     for p in &mut to_save.providers {
         if !p.token.is_empty() {
-            p.token = protect_string(&p.token);
+            p.token = protect(&p.token)?;
         }
     }
-    if let Ok(json) = serde_json::to_string_pretty(&to_save) {
-        let _ = fs::write(settings_file_path(), json);
+    let bytes = serde_json::to_vec_pretty(&to_save)?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (temp, mut file) = loop {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+        match fs::File::create_new(&temp) {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(&bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = written.and_then(|_| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
     }
-    set_startup_enabled(settings.start_with_windows);
+    result
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -438,10 +462,7 @@ pub fn set_startup_enabled(enable: bool) {
     }
 }
 
-fn protect_string(plain: &str) -> String {
-    if plain.is_empty() || plain.starts_with("dpapi:") {
-        return plain.to_string();
-    }
+fn protect_string(plain: &str) -> io::Result<String> {
     let bytes = plain.as_bytes();
     let mut in_blob = CRYPT_INTEGER_BLOB {
         cbData: bytes.len() as u32,
@@ -465,10 +486,10 @@ fn protect_string(plain: &str) -> String {
             let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
             let encoded = base64_encode(slice);
             LocalFree(out_blob.pbData as _);
-            return format!("dpapi:{}", encoded);
+            return Ok(format!("dpapi:{}", encoded));
         }
     }
-    plain.to_string()
+    Err(io::Error::last_os_error())
 }
 
 fn unprotect_string(stored: &str) -> String {
@@ -556,4 +577,37 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpapi_round_trip_protects_even_prefixed_input() {
+        let token = "dpapi:sample-test-key";
+        let protected = protect_string(token).unwrap();
+        assert!(protected.starts_with("dpapi:"));
+        assert!(!protected.contains(token));
+        assert_eq!(unprotect_string(&protected), token);
+    }
+
+    #[test]
+    fn encryption_failure_preserves_previous_settings() {
+        let path = std::env::temp_dir().join(format!("ai-tray-save-{}.json", std::process::id()));
+        let mut settings = AppSettings::default();
+        write_settings(&path, &settings, protect_string).unwrap();
+        let previous = fs::read(&path).unwrap();
+        settings.set_token("codex", "test-secret".into());
+        let result = write_settings(&path, &settings, |_| Err(io::Error::other("unavailable")));
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), previous);
+
+        settings.compact_mode = true;
+        write_settings(&path, &settings, |_| Ok("protected-value".into())).unwrap();
+        let saved: AppSettings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved.compact_mode);
+        assert_eq!(saved.token_for("codex"), "protected-value");
+        fs::remove_file(path).unwrap();
+    }
 }

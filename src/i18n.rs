@@ -81,7 +81,7 @@ pub fn status_display(code: &str) -> String {
         "cache" => pick("Cached", "Önbellek").to_string(),
         "ratelimit" => pick("Rate Limited", "Hız Sınırı").to_string(),
         "noauth" => pick("Not Signed In", "Oturum Yok").to_string(),
-        "expired" => pick("Expired", "Yetki Doldu").to_string(),
+        "expired" => pick("Expired", "Oturum Doldu").to_string(),
         "manual" => pick("Manual", "Manuel").to_string(),
         "error" => pick("Error", "Hata").to_string(),
         "nodata" => pick("No Data", "Veri Yok").to_string(),

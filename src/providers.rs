@@ -106,6 +106,11 @@ extern "system" {
     ) -> i32;
     fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> i32;
     fn TerminateJobObject(h_job: HANDLE, u_exit_code: u32) -> i32;
+    fn MoveFileExW(
+        lp_existing_file_name: *const u16,
+        lp_new_file_name: *const u16,
+        dw_flags: u32,
+    ) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -606,6 +611,27 @@ fn parse_claude_plan(sub: &str, tier: &str) -> Option<String> {
     }
 }
 
+fn atomic_write_file(path: &Path, content: &str) -> bool {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("credentials.json");
+    let tmp = path.with_file_name(format!("{}.aiusagetray.tmp", fname));
+    if fs::write(&tmp, content).is_err() {
+        return false;
+    }
+    let tmp_w = to_wide_z(&tmp.to_string_lossy());
+    let dst_w = to_wide_z(&path.to_string_lossy());
+    // MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_WRITE_THROUGH (0x8)
+    let ok = unsafe { MoveFileExW(tmp_w.as_ptr(), dst_w.as_ptr(), 0x0000_0001 | 0x0000_0008) };
+    if ok == 0 {
+        let _ = fs::remove_file(&tmp);
+        false
+    } else {
+        true
+    }
+}
+
 fn find_claude_exe() -> Option<PathBuf> {
     let candidates = [
         user_home().join(".local").join("bin").join("claude.exe"),
@@ -724,6 +750,12 @@ impl ClaudeCredentials {
             .unwrap_or(28800);
         let new_expires_ms = Utc::now().timestamp_millis() + expires_in * 1000;
 
+        // Guard against account switches or concurrent token rotation while the HTTP call was in flight.
+        let current = Self::read(path).ok().flatten()?;
+        if current.account != self.account || current.refresh_token.as_deref() != Some(rt) {
+            return Some(current);
+        }
+
         let raw = fs::read_to_string(path).ok()?;
         let mut doc: Value = serde_json::from_str(&raw).ok()?;
         let target = if doc.get("claudeAiOauth").and_then(Value::as_object).is_some() {
@@ -737,8 +769,9 @@ impl ClaudeCredentials {
             target.insert("refreshToken".to_string(), Value::String(nr.to_string()));
         }
 
-        if let Ok(serialized) = serde_json::to_string_pretty(&doc) {
-            let _ = fs::write(path, serialized);
+        let serialized = serde_json::to_string_pretty(&doc).ok()?;
+        if !atomic_write_file(path, &serialized) {
+            return None;
         }
         Self::read(path).ok().flatten()
     }

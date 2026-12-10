@@ -32,7 +32,7 @@ pub const WM_APP_SETTINGS_CHANGED: u32 = 0x8000 + 21;
 const WM_TEST_DONE: u32 = 0x8000 + 22;
 
 const WIN_W: f32 = 572.0;
-const WIN_H: f32 = 556.0;
+const WIN_H: f32 = 576.0;
 const HEADER_H: f32 = 48.0;
 const TABS_H: f32 = 40.0;
 const FOOTER_H: f32 = 48.0;
@@ -50,6 +50,7 @@ enum SAction {
     TogglePaceMarkers,
     TogglePaceWarnings,
     ToggleLocalStats,
+    ToggleAutoUpdatePricing,
     ToggleClockReset,
     ToggleHotkey,
     ToggleStartup,
@@ -569,17 +570,19 @@ fn draw_settings_on_canvas(c: &Canvas, wf: f32, hf: f32) {
                     y += 2.0;
 
                     draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Compact flyout mode", "Kompakt panel modu"), s.compact_mode, SAction::ToggleCompact, &th);
-                    y += 33.0;
+                    y += 31.0;
                     draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Show pace markers on bars", "Çubuklarda hız işaretçisi göster"), s.show_pace_markers, SAction::TogglePaceMarkers, &th);
-                    y += 33.0;
+                    y += 31.0;
                     draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Show burn-rate warnings", "Erken tükenme uyarısı göster"), s.show_pace_warnings, SAction::TogglePaceWarnings, &th);
-                    y += 33.0;
+                    y += 31.0;
                     draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Show 7-day local usage stats", "7 günlük yerel kullanım grafiği"), s.show_local_stats, SAction::ToggleLocalStats, &th);
-                    y += 33.0;
+                    y += 31.0;
+                    draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Auto-update model prices", "Fiyatları otomatik güncelle"), s.auto_update_pricing, SAction::ToggleAutoUpdatePricing, &th);
+                    y += 31.0;
                     draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Show clock time in reset countdown", "Yenilenme saatini göster"), s.show_clock_in_reset, SAction::ToggleClockReset, &th);
-                    y += 33.0;
+                    y += 31.0;
                     draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Global hotkey (Ctrl+Alt+U)", "Global kısayol (Ctrl+Alt+U)"), s.enable_global_hotkey, SAction::ToggleHotkey, &th);
-                    y += 33.0;
+                    y += 31.0;
                     draw_toggle_row(&c, &mut hits, hov, y, wf, i18n::pick("Start with Windows", "Windows ile başlat"), s.start_with_windows, SAction::ToggleStartup, &th);
                 }
                 1 => {
@@ -1073,6 +1076,11 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.settings.show_local_stats = !st.settings.show_local_stats;
                             changed = true;
                             need_refresh = true;
+                        }
+                        SAction::ToggleAutoUpdatePricing => {
+                            st.settings.auto_update_pricing = !st.settings.auto_update_pricing;
+                            changed = true;
+                            need_refresh = st.settings.auto_update_pricing;
                         }
                         SAction::ToggleClockReset => {
                             st.settings.show_clock_in_reset = !st.settings.show_clock_in_reset;

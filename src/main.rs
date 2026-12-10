@@ -5,6 +5,7 @@ mod gfx;
 mod history;
 mod i18n;
 mod models;
+mod pricing;
 mod providers;
 mod reactions;
 mod scanner;
@@ -229,6 +230,9 @@ fn trigger_refresh(hwnd: HWND, trigger: RefreshTrigger) {
     }
     flyout::update_data(&settings_clone, &results_clone, true);
 
+    if settings_clone.auto_update_pricing {
+        pricing::refresh_if_stale();
+    }
     let hwnd_num = hwnd as usize;
     std::thread::spawn(move || {
         let fresh = providers::fetch_all_enabled(&settings_clone);

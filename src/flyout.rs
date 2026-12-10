@@ -509,9 +509,9 @@ fn build_copy_summary(p: &ProviderUsage, settings: &AppSettings) -> String {
             lines.push(format!(
                 "  Today: {} ({}) | 7d: {} ({})",
                 LocalUsageStats::format_tokens(ls.today_tokens),
-                LocalUsageStats::format_usd(ls.today_cost_usd),
+                LocalUsageStats::format_usd_maybe_est(ls.today_cost_usd, ls.cost_is_estimate),
                 LocalUsageStats::format_tokens(ls.week_tokens),
-                LocalUsageStats::format_usd(ls.week_cost_usd),
+                LocalUsageStats::format_usd_maybe_est(ls.week_cost_usd, ls.cost_is_estimate),
             ));
         }
     }
@@ -1155,7 +1155,10 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                                             "{}: {} ({})",
                                             i18n::pick("Today", "Bugün"),
                                             LocalUsageStats::format_tokens(ls.today_tokens),
-                                            LocalUsageStats::format_usd(ls.today_cost_usd)
+                                            LocalUsageStats::format_usd_maybe_est(
+                                                ls.today_cost_usd,
+                                                ls.cost_is_estimate
+                                            )
                                         )
                                     } else {
                                         format!(
@@ -1169,7 +1172,10 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                                         format!(
                                             "7d: {} ({})",
                                             LocalUsageStats::format_tokens(ls.week_tokens),
-                                            LocalUsageStats::format_usd(ls.week_cost_usd)
+                                            LocalUsageStats::format_usd_maybe_est(
+                                                ls.week_cost_usd,
+                                                ls.cost_is_estimate
+                                            )
                                         )
                                     } else {
                                         format!(

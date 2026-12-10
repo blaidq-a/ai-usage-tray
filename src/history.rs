@@ -35,13 +35,27 @@ pub struct Sample {
 }
 
 impl Sample {
-    fn matches_bucket(&self, p: &ProviderUsage, b: &UsageBucket) -> bool {
+    fn matches_bucket(&self, p: &ProviderUsage, b: &UsageBucket, allow_legacy: bool) -> bool {
         self.provider_id == p.provider_id
-            && self.account == p.account_label.as_deref().unwrap_or_default()
             && self.group_key == b.group_key
             && self.short_label == b.short_label
-            && self.title == b.title
+            && if self.title.is_empty() {
+                allow_legacy
+            } else {
+                self.account == p.account_label.as_deref().unwrap_or_default()
+                    && self.title == b.title
+            }
     }
+}
+
+fn can_match_legacy_sample(provider: &ProviderUsage, bucket: &UsageBucket) -> bool {
+    provider
+        .buckets
+        .iter()
+        .filter(|other| other.group_key == bucket.group_key && other.short_label == bucket.short_label)
+        .take(2)
+        .count()
+        == 1
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -115,10 +129,11 @@ fn record_into(store: &mut HistoryStore, results: &[ProviderUsage], now: i64) ->
                 continue;
             }
             let used_pct = b.utilization_pct.clamp(0.0, 100.0) as f32;
+            let allow_legacy = can_match_legacy_sample(p, b);
             let should_append = match store
                 .samples
                 .iter()
-                .filter(|s| s.ts <= now && s.matches_bucket(p, b))
+                .filter(|s| s.ts <= now && s.matches_bucket(p, b, allow_legacy))
                 .max_by_key(|s| s.ts)
             {
                 None => true,
@@ -158,10 +173,11 @@ fn series_from(
     since_ts: i64,
     now: i64,
 ) -> Vec<(i64, f32)> {
+    let allow_legacy = can_match_legacy_sample(p, b);
     let mut pts: Vec<(i64, f32)> = store
         .samples
         .iter()
-        .filter(|s| (since_ts..=now).contains(&s.ts) && s.matches_bucket(p, b))
+        .filter(|s| (since_ts..=now).contains(&s.ts) && s.matches_bucket(p, b, allow_legacy))
         .map(|s| (s.ts, s.used_pct))
         .collect();
     pts.sort_by_key(|&(ts, _)| ts);
@@ -446,6 +462,37 @@ mod tests {
                 ..weekly_sample(1000, 20.0)
             }]
         );
+
+        // Legacy samples stay visible in the series of the matching bucket.
+        let p = make_provider("claude", "live", vec![make_bucket("", "WK", 20.0, true)]);
+        assert_eq!(series_from(&store, &p, &p.buckets[0], 0, 2000), vec![(1000, 20.0)]);
+    }
+
+    #[test]
+    fn ambiguous_legacy_sample_does_not_show_or_throttle_buckets() {
+        let now = 1_700_000_000;
+        let mut store = HistoryStore {
+            samples: vec![Sample {
+                provider_id: "gemini".into(),
+                short_label: "FLS".into(),
+                title: String::new(),
+                ..weekly_sample(now - 1, 20.0)
+            }],
+        };
+        let mut flash = make_bucket("", "FLS", 20.0, true);
+        flash.title = "Gemini Flash".into();
+        let mut flash_lite = flash.clone();
+        flash_lite.title = "Gemini Flash Lite".into();
+        let provider = make_provider("gemini", "live", vec![flash, flash_lite]);
+
+        for bucket in &provider.buckets {
+            assert!(series_from(&store, &provider, bucket, now - 1, now).is_empty());
+        }
+        assert!(record_into(&mut store, std::slice::from_ref(&provider), now));
+        for bucket in &provider.buckets {
+            assert_eq!(series_from(&store, &provider, bucket, now - 1, now), vec![(now, 20.0)]);
+        }
+        assert_eq!(store.samples.len(), 3);
     }
 
     #[test]

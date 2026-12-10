@@ -1,4 +1,5 @@
 use crate::models::{settings_dir, user_home, DailyStat, LocalUsageStats, ModelBreakdown};
+use crate::pricing;
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -9,14 +10,47 @@ use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct ModelTokens {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    #[serde(default)]
+    cache_write_5m: u64,
+    #[serde(default)]
+    cache_write_1h: u64,
+    total: u64,
+}
+
+impl ModelTokens {
+    fn add_assign(&mut self, other: &ModelTokens) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write_5m = self.cache_write_5m.saturating_add(other.cache_write_5m);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(other.cache_write_1h);
+        self.total = self.total.saturating_add(other.total);
+    }
+
+    fn cost_usd(&self, price: &pricing::ModelPrice) -> f64 {
+        (self.input as f64 * price.input
+            + self.output as f64 * price.output
+            + self.cache_read as f64 * price.cache_read
+            + self.cache_write_5m as f64 * price.cache_write_5m
+            + self.cache_write_1h as f64 * price.cache_write_1h)
+            / 1_000_000.0
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct CachedFileEntry {
     length: u64,
     modified_secs: i64,
-    /// date YYYY-MM-DD -> (tokens, cost_usd, events)
-    day_totals: HashMap<String, (u64, f64, u32)>,
-    /// date YYYY-MM-DD -> (model_name -> (tokens, cost_usd))
+    /// date YYYY-MM-DD -> event count
     #[serde(default)]
-    day_models: HashMap<String, HashMap<String, (u64, f64)>>,
+    day_events: HashMap<String, u32>,
+    /// date YYYY-MM-DD -> (normalized_model_id -> ModelTokens)
+    #[serde(default)]
+    day_models: HashMap<String, HashMap<String, ModelTokens>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -27,7 +61,7 @@ struct ScanCache {
 static CACHE: OnceLock<Mutex<ScanCache>> = OnceLock::new();
 
 fn cache_path() -> PathBuf {
-    settings_dir().join("scan_cache_v3.json")
+    settings_dir().join("scan_cache_v5.json")
 }
 
 fn get_cache() -> &'static Mutex<ScanCache> {
@@ -143,68 +177,15 @@ fn extract_json_u64(haystack: &str, key: &str) -> Option<u64> {
     None
 }
 
-fn estimate_claude_cost(
-    model: &str,
-    input: u64,
-    output: u64,
-    cache_create: u64,
-    cache_read: u64,
-) -> f64 {
-    let low = model.to_lowercase();
-    // Accurate Anthropic API pricing per 1M tokens: (input, output, cache_create, cache_read)
-    let (in_p, out_p, cc_p, cr_p) = if low.contains("opus") {
-        let is_legacy_opus = low.contains("opus-3")
-            || low.contains("opus-4-2025")
-            || low.contains("opus-4-0")
-            || low.contains("opus-4-1");
-        if is_legacy_opus {
-            (15.0, 75.0, 18.75, 1.50)
-        } else {
-            // Opus 4.5+ / 5.x
-            (5.0, 25.0, 6.25, 0.50)
-        }
-    } else if low.contains("haiku") {
-        if low.contains("3-5") || low.contains("3.5") {
-            (0.80, 4.0, 1.0, 0.08)
-        } else {
-            (1.0, 5.0, 1.25, 0.10)
-        }
-    } else {
-        // Sonnet (3.5 / 3.7 / 4 / 4.5 / 5.x)
-        (3.0, 15.0, 3.75, 0.30)
-    };
-    (input as f64 * in_p
-        + output as f64 * out_p
-        + cache_create as f64 * cc_p
-        + cache_read as f64 * cr_p)
-        / 1_000_000.0
-}
-
-fn estimate_codex_cost(model: &str, input: u64, cached_input: u64, output: u64) -> f64 {
-    let low = model.to_lowercase();
-    let uncached = input.saturating_sub(cached_input);
-    let (in_p, cached_p, out_p) = if low.contains("mini") || low.contains("nano") {
-        (0.25, 0.025, 2.0)
-    } else if low.contains("o3") || low.contains("4.1") {
-        (2.0, 0.50, 8.0)
-    } else {
-        // GPT-5 / Codex default
-        (1.25, 0.125, 10.0)
-    };
-    (uncached as f64 * in_p + cached_input as f64 * cached_p + output as f64 * out_p) / 1_000_000.0
-}
-
-fn estimate_gemini_cost(model: &str, input: u64, cached: u64, output_and_thoughts: u64) -> f64 {
-    let low = model.to_lowercase();
-    let uncached = input.saturating_sub(cached);
-    let (in_p, cached_p, out_p) = if low.contains("flash") {
-        (0.30, 0.075, 2.50)
-    } else {
-        // Gemini Pro
-        (1.25, 0.3125, 10.0)
-    };
-    (uncached as f64 * in_p + cached as f64 * cached_p + output_and_thoughts as f64 * out_p)
-        / 1_000_000.0
+/// Splits Claude `cache_creation_input_tokens` into `(5m_tokens, 1h_tokens)` when the
+/// JSONL usage object provides `cache_creation.ephemeral_5m_input_tokens` /
+/// `ephemeral_1h_input_tokens`. Falls back to pricing all cache creation at the 5-minute tier.
+fn split_claude_cache_creation(usage_src: &str, cache_create: u64) -> (u64, u64) {
+    let one_hour = extract_json_u64(usage_src, "ephemeral_1h_input_tokens")
+        .unwrap_or(0)
+        .min(cache_create);
+    // Everything outside the explicit 1-hour tier is billed at the 5-minute rate.
+    (cache_create - one_hour, one_hour)
 }
 
 fn is_claude_assistant_line(head: &str, tail: &str) -> bool {
@@ -391,22 +372,27 @@ fn parse_claude_file(path: &Path) -> CachedFileEntry {
         let model_raw = extract_json_str(head, "model")
             .or_else(|| extract_json_str(tail, "model"))
             .unwrap_or("claude-sonnet");
-        let cost = estimate_claude_cost(model_raw, input, output, cache_create, cache_read);
+        let (cw_5m, cw_1h) = split_claude_cache_creation(usage_src, cache_create);
+        let tok = ModelTokens {
+            input,
+            output,
+            cache_read,
+            cache_write_5m: cw_5m,
+            cache_write_1h: cw_1h,
+            total,
+        };
 
-        let d = entry.day_totals.entry(day_key.clone()).or_insert((0, 0.0, 0));
-        d.0 = d.0.saturating_add(total);
-        d.1 += cost;
-        d.2 = d.2.saturating_add(1);
+        let ev = entry.day_events.entry(day_key.clone()).or_insert(0);
+        *ev = ev.saturating_add(1);
 
-        let m_name = short_model_name(model_raw);
-        let m = entry
+        let model_key = pricing::model_bucket_key(model_raw);
+        entry
             .day_models
             .entry(day_key)
             .or_default()
-            .entry(m_name)
-            .or_insert((0, 0.0));
-        m.0 = m.0.saturating_add(total);
-        m.1 += cost;
+            .entry(model_key)
+            .or_default()
+            .add_assign(&tok);
     });
 
     entry
@@ -423,7 +409,7 @@ fn parse_codex_file(path: &Path) -> CachedFileEntry {
         if let Some(m) = extract_json_str(head, "model").or_else(|| extract_json_str(tail, "model"))
         {
             if !m.is_empty() {
-                current_model = short_model_name(m);
+                current_model = pricing::model_bucket_key(m);
             }
         }
 
@@ -462,20 +448,25 @@ fn parse_codex_file(path: &Path) -> CachedFileEntry {
             .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d").to_string())
             .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
 
-        let cost = estimate_codex_cost(&current_model, d_in, d_cached, d_out);
-        let d = entry.day_totals.entry(day_key.clone()).or_insert((0, 0.0, 0));
-        d.0 = d.0.saturating_add(delta);
-        d.1 += cost;
-        d.2 = d.2.saturating_add(1);
+        let tok = ModelTokens {
+            input: d_in.saturating_sub(d_cached),
+            output: d_out,
+            cache_read: d_cached,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            total: delta,
+        };
 
-        let m = entry
+        let ev = entry.day_events.entry(day_key.clone()).or_insert(0);
+        *ev = ev.saturating_add(1);
+
+        entry
             .day_models
             .entry(day_key)
             .or_default()
             .entry(current_model.clone())
-            .or_insert((0, 0.0));
-        m.0 = m.0.saturating_add(delta);
-        m.1 += cost;
+            .or_default()
+            .add_assign(&tok);
     });
 
     entry
@@ -514,22 +505,27 @@ fn parse_gemini_session_file(path: &Path) -> CachedFileEntry {
             .get("model")
             .and_then(|x| x.as_str())
             .unwrap_or("gemini-2.5-pro");
-        let cost = estimate_gemini_cost(model_raw, input, cached, output + thoughts);
 
-        let d = entry.day_totals.entry(day_key.clone()).or_insert((0, 0.0, 0));
-        d.0 = d.0.saturating_add(total);
-        d.1 += cost;
-        d.2 = d.2.saturating_add(1);
+        let tok = ModelTokens {
+            input: input.saturating_sub(cached),
+            output: output.saturating_add(thoughts),
+            cache_read: cached,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            total,
+        };
 
-        let m_name = short_model_name(model_raw);
-        let m = entry
+        let ev = entry.day_events.entry(day_key.clone()).or_insert(0);
+        *ev = ev.saturating_add(1);
+
+        let model_key = pricing::model_bucket_key(model_raw);
+        entry
             .day_models
             .entry(day_key)
             .or_default()
-            .entry(m_name)
-            .or_insert((0, 0.0));
-        m.0 = m.0.saturating_add(total);
-        m.1 += cost;
+            .entry(model_key)
+            .or_default()
+            .add_assign(&tok);
     }
     entry
 }
@@ -551,6 +547,7 @@ fn aggregate_cached_files(files: &[PathBuf], kind: ScannerKind, days: i64) -> Lo
     let start_day = today - Duration::days(days - 1);
     let mut day_map: HashMap<NaiveDate, (u64, f64, u32)> = HashMap::new();
     let mut model_map: HashMap<String, (u64, f64)> = HashMap::new();
+    let mut any_estimate = false;
 
     let mut dirty = false;
     {
@@ -578,20 +575,26 @@ fn aggregate_cached_files(files: &[PathBuf], kind: ScannerKind, days: i64) -> Lo
                 }
             };
 
-            for (d_str, (tok, cost, ev)) in &entry.day_totals {
+            for (d_str, dm) in &entry.day_models {
                 if let Ok(d) = NaiveDate::parse_from_str(d_str, "%Y-%m-%d") {
                     if d >= start_day && d <= today {
+                        let ev = entry.day_events.get(d_str).copied().unwrap_or(0);
                         let agg = day_map.entry(d).or_insert((0, 0.0, 0));
-                        agg.0 = agg.0.saturating_add(*tok);
-                        agg.1 += *cost;
-                        agg.2 = agg.2.saturating_add(*ev);
+                        agg.2 = agg.2.saturating_add(ev);
 
-                        if let Some(dm) = entry.day_models.get(d_str) {
-                            for (m_name, (mtok, mcost)) in dm {
-                                let magg = model_map.entry(m_name.clone()).or_insert((0, 0.0));
-                                magg.0 = magg.0.saturating_add(*mtok);
-                                magg.1 += *mcost;
+                        for (model_id, toks) in dm {
+                            let (price, exact) = pricing::lookup(model_id);
+                            if toks.total > 0 && !exact {
+                                any_estimate = true;
                             }
+                            let cost = toks.cost_usd(&price);
+                            agg.0 = agg.0.saturating_add(toks.total);
+                            agg.1 += cost;
+
+                            let m_name = short_model_name(model_id);
+                            let magg = model_map.entry(m_name).or_insert((0, 0.0));
+                            magg.0 = magg.0.saturating_add(toks.total);
+                            magg.1 += cost;
                         }
                     }
                 }
@@ -601,6 +604,8 @@ fn aggregate_cached_files(files: &[PathBuf], kind: ScannerKind, days: i64) -> Lo
             save_cache(&cache);
         }
     }
+
+    stats.cost_is_estimate = any_estimate;
 
     for i in 0..days {
         let d = start_day + Duration::days(i);
@@ -754,6 +759,14 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
+    fn entry_day_tokens(entry: &CachedFileEntry, day: &str) -> u64 {
+        entry
+            .day_models
+            .get(day)
+            .map(|m| m.values().fold(0u64, |acc, t| acc.saturating_add(t.total)))
+            .unwrap_or(0)
+    }
+
     #[test]
     fn codex_daily_totals_count_only_increases() {
         let path = std::env::temp_dir().join(format!("ai-tray-codex-{}.jsonl", std::process::id()));
@@ -775,9 +788,9 @@ mod tests {
         fs::write(&path, lines).unwrap();
         let usage = parse_codex_file(&path);
         fs::remove_file(path).unwrap();
-        assert_eq!(usage.day_totals["2026-02-01"].0, 120);
-        assert_eq!(usage.day_totals["2026-02-01"].2, 1);
-        assert_eq!(usage.day_totals["2026-02-02"].0, 35);
+        assert_eq!(entry_day_tokens(&usage, "2026-02-01"), 120);
+        assert_eq!(usage.day_events["2026-02-01"], 1);
+        assert_eq!(entry_day_tokens(&usage, "2026-02-02"), 35);
     }
 
     #[test]
@@ -800,8 +813,13 @@ mod tests {
         fs::write(&path, format!("{line}\n{line}\n{user}\n")).unwrap();
         let usage = parse_claude_file(&path);
         fs::remove_file(path).unwrap();
-        let day: u64 = usage.day_totals.values().map(|d| d.0).sum();
-        let count: u64 = usage.day_totals.values().map(|d| d.2 as u64).sum();
+        let day: u64 = usage
+            .day_models
+            .values()
+            .flat_map(|m| m.values())
+            .map(|t| t.total)
+            .sum();
+        let count: u64 = usage.day_events.values().map(|&c| c as u64).sum();
         assert_eq!(day, 15);
         assert_eq!(count, 1, "duplicate requestId and user lines must not be counted");
     }
@@ -818,6 +836,88 @@ mod tests {
         fs::write(&path, format!("{line}\n")).unwrap();
         let usage = parse_codex_file(&path);
         fs::remove_file(path).unwrap();
-        assert_eq!(usage.day_totals.values().next().map(|d| d.0), Some(u64::MAX));
+        let first = usage
+            .day_models
+            .values()
+            .next()
+            .and_then(|m| m.values().next())
+            .map(|t| t.total);
+        assert_eq!(first, Some(u64::MAX));
+    }
+
+    #[test]
+    fn claude_1h_vs_5m_cache_write_split() {
+        let path = std::env::temp_dir().join(format!(
+            "ai-tray-claude-cache-split-{}.jsonl",
+            std::process::id()
+        ));
+        // Event 1: 1M 1h cache write + 1M 5m cache write on claude-opus-5-5 ($4 in -> $8 1h, $5 5m)
+        let split_line = r#"{"message":{"id":"msg_1","role":"assistant","model":"claude-opus-5-5","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":2000000,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000,"ephemeral_5m_input_tokens":1000000}}},"requestId":"req_1","type":"assistant","timestamp":"2026-02-01T12:00:00Z"}"#;
+        // Event 2: legacy format without cache_creation breakdown -> 1M billed at 5m tier ($5)
+        let legacy_line = r#"{"message":{"id":"msg_2","role":"assistant","model":"claude-opus-5-5","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":1000000,"cache_read_input_tokens":0}},"requestId":"req_2","type":"assistant","timestamp":"2026-02-01T13:00:00Z"}"#;
+        fs::write(&path, format!("{split_line}\n{legacy_line}\n")).unwrap();
+        let usage = parse_claude_file(&path);
+        fs::remove_file(path).unwrap();
+
+        let toks = usage
+            .day_models
+            .values()
+            .next()
+            .and_then(|m| m.get("claude-opus-5-5"))
+            .expect("claude-opus-5-5 tokens should be present");
+        assert_eq!(toks.cache_write_1h, 1_000_000);
+        assert_eq!(toks.cache_write_5m, 2_000_000);
+
+        let price = pricing::ModelPrice {
+            input: 4.0,
+            output: 20.0,
+            cache_read: 0.20,
+            cache_write_5m: 5.0,
+            cache_write_1h: 8.0,
+        };
+        // 1M * $8 (1h) + 2M * $5 (5m) = $18.00
+        let cost = toks.cost_usd(&price);
+        assert!((cost - 18.0).abs() < 1e-6, "expected $18.00, got ${cost}");
+    }
+
+    #[test]
+    fn claude_cache_split_always_prices_exactly_the_reported_total() {
+        for (five_minutes, one_hour, total, expected) in [
+            (80, 60, 100, (40, 60)),
+            (20, 30, 100, (70, 30)),
+            (30, 120, 100, (0, 100)),
+            (150, 0, 100, (100, 0)),
+            (u64::MAX, u64::MAX, 0, (0, 0)),
+        ] {
+            let usage = format!(
+                r#"{{"cache_creation":{{"ephemeral_5m_input_tokens":{five_minutes},"ephemeral_1h_input_tokens":{one_hour}}}}}"#
+            );
+            assert_eq!(split_claude_cache_creation(&usage, total), expected);
+        }
+    }
+
+    #[test]
+    fn keeps_separate_token_buckets_for_dated_models() {
+        let path = std::env::temp_dir().join(format!(
+            "ai-tray-codex-dated-{}.jsonl",
+            std::process::id()
+        ));
+        let lines: Vec<_> = [("OPENAI/GPT-4O-2024-05-13", 10), ("gpt-4o-2024-08-06", 30)]
+            .into_iter()
+            .map(|(model, input)| serde_json::json!({
+                "model": model,
+                "timestamp": "2026-02-01T12:00:00Z",
+                "payload": {"type": "token_count", "info": {"total_token_usage": {
+                    "input_tokens": input, "total_tokens": input
+                }}}
+            }).to_string())
+            .collect();
+        fs::write(&path, lines.join("\n")).unwrap();
+        let usage = parse_codex_file(&path);
+        fs::remove_file(path).unwrap();
+        let models = usage.day_models.values().next().unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models["gpt-4o-2024-05-13"].input, 10);
+        assert_eq!(models["gpt-4o-2024-08-06"].input, 20);
     }
 }

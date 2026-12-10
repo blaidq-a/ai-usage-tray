@@ -77,7 +77,9 @@ impl UsageBucket {
         }
         let rem_hours = rem_secs / 3600.0;
         let elapsed_hours = self.window_total_hours - rem_hours;
-        if elapsed_hours < 0.15 {
+        // Early in a window the burn rate is just a few minutes of usage extrapolated; wait until
+        // 15% of the window has passed (45 min of a 5h window) before projecting depletion.
+        if elapsed_hours < (self.window_total_hours * 0.15).max(0.15) {
             return None;
         }
         let burn_per_hour = self.utilization_pct / elapsed_hours;
@@ -137,6 +139,7 @@ pub struct ModelBreakdown {
 pub struct LocalUsageStats {
     pub has_data: bool,
     pub is_token_based: bool,
+    pub cost_is_estimate: bool,
     pub today_tokens: u64,
     pub today_cost_usd: f64,
     pub week_tokens: u64,
@@ -165,6 +168,15 @@ impl LocalUsageStats {
             format!("${:.1}", u)
         } else {
             format!("${:.2}", u)
+        }
+    }
+
+    pub fn format_usd_maybe_est(u: f64, is_estimate: bool) -> String {
+        let base = Self::format_usd(u);
+        if is_estimate {
+            format!("≈{}", base)
+        } else {
+            base
         }
     }
 }
@@ -225,6 +237,7 @@ pub struct AppSettings {
     pub show_pace_markers: bool,
     pub show_pace_warnings: bool,
     pub show_local_stats: bool,
+    pub auto_update_pricing: bool,
     pub show_clock_in_reset: bool,
     pub start_with_windows: bool,
     pub enable_global_hotkey: bool,
@@ -257,6 +270,7 @@ impl Default for AppSettings {
             show_pace_markers: true,
             show_pace_warnings: true,
             show_local_stats: true,
+            auto_update_pricing: true,
             show_clock_in_reset: true,
             start_with_windows: false,
             enable_global_hotkey: true,

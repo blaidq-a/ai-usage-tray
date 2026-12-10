@@ -271,7 +271,90 @@ impl ClaudeBackoffCache {
 static CLAUDE_CACHE: OnceLock<Mutex<ClaudeBackoffCache>> = OnceLock::new();
 
 fn claude_cache() -> &'static Mutex<ClaudeBackoffCache> {
-    CLAUDE_CACHE.get_or_init(|| Mutex::new(ClaudeBackoffCache::default()))
+    CLAUDE_CACHE.get_or_init(|| {
+        let mut cache = ClaudeBackoffCache::default();
+        if let Some(saved) = fs::read_to_string(claude_last_good_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<SavedClaudeQuota>(s.trim_start_matches('\u{feff}')).ok())
+        {
+            cache.account = saved.account;
+            cache.last_good = Some(saved.into_usage());
+        }
+        Mutex::new(cache)
+    })
+}
+
+/// Last good Claude quota on disk, so a rate limit right after a restart still shows greyed bars.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedClaudeQuota {
+    account: Option<u64>,
+    plan_tag: Option<String>,
+    last_updated_ts: Option<i64>,
+    buckets: Vec<SavedBucket>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedBucket {
+    group_key: String,
+    short_label: String,
+    title: String,
+    utilization_pct: f64,
+    window_total_hours: f64,
+}
+
+impl SavedClaudeQuota {
+    fn from_usage(account: Option<u64>, u: &ProviderUsage) -> Self {
+        Self {
+            account,
+            plan_tag: u.plan_tag.clone(),
+            last_updated_ts: u.last_updated_utc.map(|t| t.timestamp()),
+            buckets: u
+                .buckets
+                .iter()
+                .map(|b| SavedBucket {
+                    group_key: b.group_key.clone(),
+                    short_label: b.short_label.clone(),
+                    title: b.title.clone(),
+                    utilization_pct: b.utilization_pct,
+                    window_total_hours: b.window_total_hours,
+                })
+                .collect(),
+        }
+    }
+
+    fn into_usage(self) -> ProviderUsage {
+        ProviderUsage {
+            provider_id: "claude".to_string(),
+            plan_tag: self.plan_tag,
+            last_updated_utc: self.last_updated_ts.and_then(|t| DateTime::from_timestamp(t, 0)),
+            buckets: self
+                .buckets
+                .into_iter()
+                .map(|b| UsageBucket {
+                    group_key: b.group_key,
+                    short_label: b.short_label,
+                    title: b.title,
+                    utilization_pct: b.utilization_pct,
+                    resets_at_utc: None,
+                    window_total_hours: b.window_total_hours,
+                    detail_text: None,
+                    is_available: false,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+}
+
+fn claude_last_good_path() -> PathBuf {
+    settings_dir().join("claude_last_quota_v1.json")
+}
+
+fn save_claude_last_good(account: Option<u64>, u: &ProviderUsage) {
+    if let Ok(json) = serde_json::to_string(&SavedClaudeQuota::from_usage(account, u)) {
+        let _ = fs::create_dir_all(settings_dir());
+        let _ = atomic_write_file(&claude_last_good_path(), &json);
+    }
 }
 
 pub fn provider_display_name(id: &str) -> &'static str {
@@ -931,6 +1014,7 @@ fn fetch_claude_quota() -> ProviderUsage {
                     u.status_code = "live".to_string();
                     u.last_updated_utc = Some(Utc::now());
                     cache.last_good = Some(u.clone());
+                    save_claude_last_good(cache.account, &u);
                 }
             } else {
                 u.status_code = "error".to_string();
@@ -1748,5 +1832,31 @@ mod claude_tests {
         assert_eq!(cache.last_good.as_ref().unwrap().buckets[0].resets_at_utc, Some(reset));
         cache.select_account(Some(2));
         assert!(cache.with_cached_quota(error).buckets.is_empty());
+    }
+
+    #[test]
+    fn saved_quota_round_trips_as_inactive_cache() {
+        let usage = ProviderUsage {
+            plan_tag: Some("Pro".to_string()),
+            buckets: vec![UsageBucket {
+                group_key: String::new(),
+                short_label: "WK".to_string(),
+                title: "Weekly limit".to_string(),
+                utilization_pct: 12.0,
+                resets_at_utc: Some(Utc::now()),
+                window_total_hours: 168.0,
+                detail_text: None,
+                is_available: true,
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&SavedClaudeQuota::from_usage(Some(7), &usage)).unwrap();
+        let saved: SavedClaudeQuota = serde_json::from_str(&json).unwrap();
+        assert_eq!(saved.account, Some(7));
+        let restored = saved.into_usage();
+        assert_eq!(restored.plan_tag.as_deref(), Some("Pro"));
+        assert_eq!(restored.buckets[0].utilization_pct, 12.0);
+        assert!(!restored.buckets[0].is_available);
+        assert_eq!(restored.buckets[0].resets_at_utc, None);
     }
 }

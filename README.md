@@ -76,8 +76,8 @@ Then double-click the generated `AIUsageTray.exe`.
 
 ## Privacy & Security
 
-- **100% Local & Direct:** All requests go directly from your PC to the respective provider endpoints over HTTPS (TLS 1.2). No intermediary server, no analytics, no telemetry.
-- **Optional Price List Updates:** When **Auto-update model prices** is enabled (on by default), the app downloads the public [LiteLLM model price list](https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json) from `raw.githubusercontent.com` once a day to keep local token cost estimates up to date. The request sends no user data, and the option can be turned off anytime in **Settings → General**.
+- **100% Local & Direct:** All quota requests go directly from your PC to the respective provider endpoints over HTTPS (TLS 1.2). No intermediary server, no analytics, no telemetry.
+- **Optional Price List Updates:** When **Auto-update model prices** is enabled (on by default), the app downloads the public [LiteLLM model price list](https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json) from `raw.githubusercontent.com` once a day to keep local token cost estimates up to date. The request goes over HTTPS (TLS version per Windows defaults), does not follow redirects, sends no user data, and prices outside a sane range are ignored. The option can be turned off anytime in **Settings → General**.
 - **Encrypted Storage:** Any manually entered tokens or API keys are stored locally in `%LOCALAPPDATA%\AIUsageTray\settings.json` encrypted with **Windows DPAPI (`DataProtectionScope.CurrentUser`)**.
 - **Clean Native Architecture:** Written in pure Rust + Win32/GDI+/WinHTTP (~5 MB private RAM, no Electron, no WebView2, no .NET CLR) under [`src/`](src/).
 

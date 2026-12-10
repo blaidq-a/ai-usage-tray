@@ -50,7 +50,20 @@ pub struct ModelPrice {
     pub cache_write_1h: f64,
 }
 
+/// Upper bound for any accepted price, in USD per 1M tokens. Anything above it (or non-finite)
+/// from the remote list or the disk cache is treated as corrupt and ignored.
+const MAX_PRICE_PER_M: f64 = 1_000.0;
+/// Caps on the filtered catalogue so a hostile or bloated list cannot grow memory or the cache.
+const MAX_ENTRIES: usize = 5_000;
+const MAX_MODEL_ID_LEN: usize = 128;
+
 impl ModelPrice {
+    fn is_sane(&self) -> bool {
+        [self.input, self.output, self.cache_read, self.cache_write_5m, self.cache_write_1h]
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=MAX_PRICE_PER_M).contains(v))
+    }
+
     const fn claude(input: f64, output: f64, cache_read: f64) -> Self {
         Self {
             input,
@@ -107,6 +120,15 @@ fn load_cache_from_path(path: &Path) -> PricingCache {
     fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<PricingCache>(s.trim_start_matches('\u{feff}')).ok())
+        .map(|mut cache| {
+            cache
+                .models
+                .retain(|id, price| id.len() <= MAX_MODEL_ID_LEN && price.price.is_sane());
+            if cache.models.len() > MAX_ENTRIES {
+                cache.models.clear();
+            }
+            cache
+        })
         .unwrap_or_default()
 }
 
@@ -742,13 +764,14 @@ fn entry_to_price(norm: &str, e: &LiteLlmEntry) -> Option<ModelPrice> {
         .map(|v| v * 1_000_000.0)
         .unwrap_or_else(|| if is_claude { input * 2.0 } else { 0.0 });
 
-    Some(ModelPrice {
+    let price = ModelPrice {
         input,
         output,
         cache_read,
         cache_write_5m,
         cache_write_1h,
-    })
+    };
+    price.is_sane().then_some(price)
 }
 
 struct FilteredPriceMap(PriceMap);
@@ -770,6 +793,10 @@ impl<'de> Deserialize<'de> for FilteredPriceMap {
                 let mut best: HashMap<String, ((u8, u8, String, u8), ModelPrice)> = HashMap::new();
 
                 while let Some(raw_key) = access.next_key::<String>()? {
+                    if raw_key.len() > MAX_MODEL_ID_LEN || best.len() >= MAX_ENTRIES {
+                        let _ = access.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
                     let full = normalize_full_model_id(&raw_key);
                     let norm = strip_date_suffix(&full);
                     if !is_relevant_model(norm) {
@@ -1002,6 +1029,14 @@ fn open_litellm_stream() -> Result<WinHttpStream, String> {
             WinHttpCloseHandle(h_session);
             return Err("WinHttpOpenRequest failed".to_string());
         }
+        // Never follow redirects: prices are only accepted from the fixed GitHub raw host.
+        let never_redirect: u32 = 0; // WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+        WinHttpSetOption(
+            h_request,
+            88, // WINHTTP_OPTION_REDIRECT_POLICY
+            (&never_redirect as *const u32).cast(),
+            std::mem::size_of_val(&never_redirect) as u32,
+        );
 
         let mut stream = WinHttpStream {
             h_session,
@@ -1086,8 +1121,10 @@ fn save_replacement(
     fetched: Result<PriceMap, String>,
 ) -> Option<PricingCache> {
     let models = fetched.ok()?;
+    // Compare against a capped previous size so one bloated catalogue cannot block later updates.
     if models.len() < 50
-        || models.len() < current_count.div_ceil(2)
+        || models.len() > MAX_ENTRIES
+        || models.len() < current_count.min(400).div_ceil(2)
         || !["claude-", "gpt-", "gemini-"]
             .iter()
             .all(|prefix| models.keys().any(|id| id.starts_with(prefix)))
@@ -1514,5 +1551,27 @@ mod tests {
             stream.read(&mut [0]).unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    #[test]
+    fn absurd_or_non_finite_prices_are_rejected() {
+        let entry: LiteLlmEntry = serde_json::from_str(
+            r#"{"input_cost_per_token": 1e300, "output_cost_per_token": 0.00002, "mode": "chat"}"#,
+        )
+        .unwrap();
+        assert!(entry_to_price("claude-opus-5-5", &entry).is_none());
+
+        let dir = std::env::temp_dir().join(format!("aiut_price_sane_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("pricing_cache_v1.json");
+        fs::write(
+            &path,
+            r#"{"fetched_at":1,"models":{"gpt-ok":{"input":2.0,"output":10.0,"cache_read":0.1,"cache_write_5m":0.0,"cache_write_1h":0.0},"gpt-bad":{"input":1e9,"output":10.0,"cache_read":0.1,"cache_write_5m":0.0,"cache_write_1h":0.0}}}"#,
+        )
+        .unwrap();
+        let cache = load_cache_from_path(&path);
+        assert!(cache.models.contains_key("gpt-ok"));
+        assert!(!cache.models.contains_key("gpt-bad"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -11,7 +11,7 @@
 [![RAM](https://img.shields.io/badge/RAM-~5%20MB-34D399?style=flat-square)](#download--run)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F97316?style=flat-square)](LICENSE)
 
-*Track **Claude**, **Antigravity**, **OpenAI Codex**, **Gemini CLI**, **GitHub Copilot**, **Cursor**, and **OpenRouter** right from your taskbar — ultra-lightweight native Rust + Win32 (~5 MB RAM, single ~820 KB executable, zero runtime dependencies).*
+*Track **Claude**, **Antigravity**, **OpenAI Codex**, **Gemini CLI**, **GitHub Copilot**, **Cursor**, and **OpenRouter** right from your taskbar — ultra-lightweight native Rust + Win32 (~5 MB RAM, single ~980 KB executable, zero runtime dependencies).*
 
 </div>
 
@@ -60,7 +60,7 @@
 
 ## Download & Run
 
-Download the ready-to-run single-file executable from the [**Latest Release**](https://github.com/blaidq-a/ai-usage-tray/releases/latest) (`AIUsageTray.exe`, ~820 KB — no installation or runtime required), or build from source with Rust (`cargo`):
+Download the ready-to-run single-file executable from the [**Latest Release**](https://github.com/blaidq-a/ai-usage-tray/releases/latest) (`AIUsageTray.exe`, ~980 KB — no installation or runtime required), or build from source with Rust (`cargo`):
 
 ```powershell
 git clone https://github.com/blaidq-a/ai-usage-tray.git

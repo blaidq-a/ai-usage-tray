@@ -1245,6 +1245,7 @@ fn fetch_codex(settings: &AppSettings) -> ProviderUsage {
                     .get("credits")
                     .and_then(|c| c.get("balance"))
                     .and_then(|x| x.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| x.as_f64()))
+                    .filter(|bal| bal.abs() >= 0.005)
                 {
                     u.extra_summary = Some(format!(
                         "{}: ${:.2}",
@@ -1710,6 +1711,7 @@ mod claude_tests {
     fn expired_access_token_does_not_request_live_quota() {
         let credentials = ClaudeCredentials {
             token: "unused-test-token".to_string(),
+            refresh_token: None,
             expires_at_ms: Some(Utc::now().timestamp_millis() - 1000),
             account: 1,
             plan: None,

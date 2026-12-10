@@ -44,7 +44,25 @@ impl UsageBucket {
         Some((rem_secs / (self.window_total_hours * 3600.0)).clamp(0.0, 1.0))
     }
 
+    /// True when the current burn rate empties the bucket before it resets.
+    pub fn is_ahead_of_pace(&self) -> bool {
+        self.early_depletion_hours().is_some()
+    }
+
     pub fn format_pace_warning(&self) -> Option<String> {
+        let hours_until_empty = self.early_depletion_hours()?;
+        let secs = (hours_until_empty * 3600.0) as i64;
+        let dur = i18n::format_duration_secs(secs);
+        let clock = i18n::format_clock(Utc::now() + chrono::Duration::seconds(secs));
+        if i18n::is_tr() {
+            Some(format!("bu hızla {} içinde biter · {}", dur, clock))
+        } else {
+            Some(format!("runs out in {} at this pace · {}", dur, clock))
+        }
+    }
+
+    /// Hours until empty at the current burn rate, only when that comes before the reset.
+    fn early_depletion_hours(&self) -> Option<f64> {
         if !self.is_available || self.window_total_hours <= 0.0 {
             return None;
         }
@@ -67,15 +85,7 @@ impl UsageBucket {
             return None;
         }
         let hours_until_empty = rem_pct / burn_per_hour;
-        if hours_until_empty < rem_hours * 0.92 {
-            let dur = i18n::format_duration_secs((hours_until_empty * 3600.0) as i64);
-            if i18n::is_tr() {
-                return Some(format!("bu hızla {} içinde biter", dur));
-            } else {
-                return Some(format!("runs out in {} at this pace", dur));
-            }
-        }
-        None
+        (hours_until_empty < rem_hours * 0.92).then_some(hours_until_empty)
     }
 
     pub fn format_reset_countdown(&self, include_clock: bool) -> String {

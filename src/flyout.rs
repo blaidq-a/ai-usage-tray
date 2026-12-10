@@ -48,6 +48,14 @@ const FLYOUT_W: f32 = 356.0;
 const MAX_FLYOUT_H: f32 = 640.0;
 const HEADER_H: f32 = 46.0;
 const FOOTER_H: f32 = 40.0;
+const SPARKLINE_LABEL_H: f32 = 15.0;
+const SPARKLINE_H: f32 = 34.0;
+const SPARKLINE_GAP: f32 = 7.0;
+const SPARKLINE_ROW_H: f32 = SPARKLINE_LABEL_H + SPARKLINE_H + SPARKLINE_GAP;
+const DRAWER_GAP: f32 = 6.0;
+const DRAWER_TOP_PADDING: f32 = 8.0;
+const DRAWER_ACTION_ROW_H: f32 = 30.0;
+const ANTIGRAVITY_FILTER_ROW_H: f32 = 34.0;
 const TIMER_SHIMMER: usize = 201;
 const TIMER_COPIED: usize = 202;
 const TIMER_REACTION: usize = 203;
@@ -256,6 +264,14 @@ pub fn show_flyout_at_cursor(hwnd: HWND) {
     }
 }
 
+fn sparkline_buckets(p: &ProviderUsage) -> impl Iterator<Item = &crate::models::UsageBucket> {
+    p.buckets.iter().filter(|b| b.window_total_hours >= 24.0)
+}
+
+fn sparkline_section_height(p: &ProviderUsage) -> f32 {
+    sparkline_buckets(p).count() as f32 * SPARKLINE_ROW_H
+}
+
 fn measure_content_height(st: &FlyoutState) -> f32 {
     if st.results.is_empty() {
         return 112.0;
@@ -301,10 +317,11 @@ fn measure_content_height(st: &FlyoutState) -> f32 {
         }
 
         if st.expanded.contains(&p.provider_id) {
-            y += 8.0;
+            y += DRAWER_GAP + DRAWER_TOP_PADDING;
             if p.provider_id == "antigravity" {
-                y += 36.0;
+                y += ANTIGRAVITY_FILTER_ROW_H;
             }
+            y += sparkline_section_height(p);
             if let Some(ls) = &p.local_stats {
                 if ls.has_data && st.settings.show_local_stats {
                     y += 26.0;
@@ -314,7 +331,7 @@ fn measure_content_height(st: &FlyoutState) -> f32 {
                     }
                 }
             }
-            y += 34.0;
+            y += DRAWER_ACTION_ROW_H;
         }
     }
     y + 10.0
@@ -695,8 +712,11 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                             );
                         }
 
-                        // Soft tinted status pill + crisp vector chevron
+                        // Live is the normal state: a quiet dot. Anything else gets a labelled pill.
                         let scol = status_color(&p.status_code, &th);
+                        if p.status_code == "live" {
+                            c.fill_circle(w - 40.0, hdr_y + hdr_h / 2.0, 3.0, scol);
+                        } else {
                         let stxt = i18n::status_display(&p.status_code);
                         let sw = c.measure_text_width(&stxt, 10.5, true);
                         let pill_w = sw + 22.0;
@@ -721,6 +741,7 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                             scol,
                             Align::Left,
                         );
+                        }
 
                         c.draw_icon_chevron(
                             w - 22.0,
@@ -769,7 +790,8 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                                 let show_used = settings_clone.show_used_instead_of_remaining;
                                 let display_pct = if show_used { b.utilization_pct } else { rem };
                                 let fill_frac = (display_pct / 100.0) as f32;
-                                let bcol = bar_color_for_remaining(rem, &th);
+                                let ahead = b.is_available && b.is_ahead_of_pace();
+                                let bcol = bar_color_for_remaining(rem, ahead, &th);
                                 let pace = if b.is_available && settings_clone.show_pace_markers {
                                     b.remaining_time_fraction().map(|f| {
                                         if show_used {
@@ -813,13 +835,7 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                                 } else {
                                     i18n::pick("left", "kaldı")
                                 };
-                                let pct_col = if rem <= 10.0 {
-                                    th.red
-                                } else if rem <= 25.0 {
-                                    th.amber
-                                } else {
-                                    th.text
-                                };
+                                let pct_col = if rem <= 25.0 || ahead { bcol } else { th.text };
                                 c.draw_text(
                                     &pct_str,
                                     w - 98.0,
@@ -957,11 +973,12 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
 
                     // Expandable drawer
                     if expanded_clone.contains(&p.provider_id) {
-                        y += 6.0;
+                        y += DRAWER_GAP;
                         let drawer_start = y;
-                        let mut drawer_h = 36.0;
+                        let spark_h = sparkline_section_height(p);
+                        let mut drawer_h = 36.0 + spark_h;
                         if p.provider_id == "antigravity" {
-                            drawer_h += 36.0;
+                            drawer_h += ANTIGRAVITY_FILTER_ROW_H;
                         }
                         if let Some(ls) = &p.local_stats {
                             if ls.has_data && settings_clone.show_local_stats {
@@ -984,7 +1001,7 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                             );
                         }
 
-                        y += 8.0;
+                        y += DRAWER_TOP_PADDING;
 
                         if p.provider_id == "antigravity" {
                             if y + 26.0 >= body_top && y <= body_bottom {
@@ -1045,7 +1062,89 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                                     });
                                 }
                             }
-                            y += 34.0;
+                            y += ANTIGRAVITY_FILTER_ROW_H;
+                        }
+
+                        if spark_h > 0.0 {
+                            let now_dt = Utc::now();
+                            let window_secs = 7 * 24 * 3600_i64;
+                            let since_dt = now_dt - chrono::Duration::seconds(window_secs);
+                            let since_ts = since_dt.timestamp();
+                            let span = window_secs as f32;
+
+                            for b in sparkline_buckets(p) {
+                                if y + SPARKLINE_LABEL_H + SPARKLINE_H >= body_top
+                                    && y <= body_bottom
+                                {
+                                    let lbl = if b.group_key.is_empty() {
+                                        format!(
+                                            "{} · {}",
+                                            b.short_label,
+                                            i18n::pick("7 days", "7 gün")
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} · {} · {}",
+                                            b.short_label,
+                                            b.group_key,
+                                            i18n::pick("7 days", "7 gün")
+                                        )
+                                    };
+                                    c.draw_text(
+                                        &lbl,
+                                        22.0,
+                                        y,
+                                        w - 44.0,
+                                        SPARKLINE_LABEL_H,
+                                        9.8,
+                                        false,
+                                        th.dim,
+                                        Align::Left,
+                                    );
+                                    let raw = crate::history::series(p, b, since_dt);
+                                    if raw.len() >= 2 {
+                                        let pts: Vec<(f32, f32)> = raw
+                                            .iter()
+                                            .map(|&(ts, used_pct)| {
+                                                let nx = ((ts - since_ts) as f32 / span)
+                                                    .clamp(0.0, 1.0);
+                                                let ny = (used_pct / 100.0).clamp(0.0, 1.0);
+                                                (nx, ny)
+                                            })
+                                            .collect();
+                                        let scol = if b.is_ahead_of_pace() {
+                                            th.amber
+                                        } else {
+                                            th.accent
+                                        };
+                                        c.draw_sparkline(
+                                            22.0,
+                                            y + SPARKLINE_LABEL_H,
+                                            w - 44.0,
+                                            SPARKLINE_H,
+                                            &pts,
+                                            scol,
+                                            &th,
+                                        );
+                                    } else {
+                                        c.draw_text(
+                                            i18n::pick(
+                                                "Collecting history…",
+                                                "Geçmiş toplanıyor…",
+                                            ),
+                                            22.0,
+                                            y + SPARKLINE_LABEL_H,
+                                            w - 44.0,
+                                            SPARKLINE_H,
+                                            10.0,
+                                            false,
+                                            th.dim,
+                                            Align::Left,
+                                        );
+                                    }
+                                }
+                                y += SPARKLINE_ROW_H;
+                            }
                         }
 
                         if let Some(ls) = &p.local_stats {
@@ -1206,7 +1305,7 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                                 action: HitAction::Settings,
                             });
                         }
-                        y += 30.0;
+                        y += DRAWER_ACTION_ROW_H;
                     }
                 }
             }
@@ -1257,8 +1356,11 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                 action: HitAction::DragHeader,
             });
 
-            let ago = format_ago(st.last_updated_utc);
-            c.draw_text(&ago, 134.0, 0.0, 76.0, HEADER_H, 10.5, false, th.dim, Align::Right);
+            // Fraction of the auto-refresh interval already elapsed, drawn as a ring on Refresh.
+            let interval_secs = st.settings.refresh_interval_minutes.clamp(1, 60) as f32 * 60.0;
+            let refresh_progress = st.last_updated_utc.filter(|_| !st.is_refreshing).map(|t| {
+                ((Utc::now() - t).num_seconds().max(0) as f32 / interval_secs).min(1.0)
+            });
 
             // 4 crisp vector icon buttons: Refresh, Pin, Compact, Settings
             let btn_size = 28.0;
@@ -1291,7 +1393,15 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                 let cx = bx + btn_size / 2.0;
                 let cy = by + btn_size / 2.0;
                 match kind {
-                    0 => c.draw_icon_refresh(cx, cy, icol),
+                    0 => {
+                        if let Some(frac) = refresh_progress {
+                            c.draw_arc(cx, cy, 11.0, -90.0, 360.0, th.border_subtle, 1.6);
+                            if frac > 0.0 {
+                                c.draw_arc(cx, cy, 11.0, -90.0, 360.0 * frac, with_alpha(th.accent, 170), 1.6);
+                            }
+                        }
+                        c.draw_icon_refresh(cx, cy, icol)
+                    }
                     1 => c.draw_icon_pin(cx, cy, st.pinned, icol),
                     2 => c.draw_icon_compact(cx, cy, st.settings.compact_mode, icol),
                     _ => c.draw_icon_settings(cx, cy, icol),
@@ -1312,16 +1422,14 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
             c.draw_line(0.0, fy + 0.5, w, fy + 0.5, th.border_subtle, 1.0);
 
             let enabled_cnt = st.settings.providers.iter().filter(|p| p.enabled).count();
-            let meta = if i18n::is_tr() {
-                format!(
-                    "{}dk oto · {} servis",
-                    st.settings.refresh_interval_minutes, enabled_cnt
-                )
+            let ago = format_ago(st.last_updated_utc);
+            let meta = if ago.is_empty() {
+                i18n::pick(&format!("{} services", enabled_cnt), &format!("{} servis", enabled_cnt))
+                    .to_string()
+            } else if i18n::is_tr() {
+                format!("{} güncellendi · {} servis", ago, enabled_cnt)
             } else {
-                format!(
-                    "{}m auto · {} services",
-                    st.settings.refresh_interval_minutes, enabled_cnt
-                )
+                format!("Updated {} · {} services", ago, enabled_cnt)
             };
             c.draw_text(&meta, 16.0, fy, 155.0, FOOTER_H, 10.5, false, th.dim, Align::Left);
 

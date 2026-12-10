@@ -2,6 +2,7 @@
 
 mod flyout;
 mod gfx;
+mod history;
 mod i18n;
 mod models;
 mod providers;
@@ -75,6 +76,13 @@ unsafe fn show_save_error(hwnd: HWND, error: &std::io::Error) {
 struct RefreshState {
     running: bool,
     pending: bool,
+}
+
+#[derive(PartialEq)]
+enum RefreshTrigger {
+    Timer,
+    Requested,
+    SettingsChanged,
 }
 
 impl RefreshState {
@@ -200,19 +208,25 @@ unsafe fn apply_hotkey_and_timer(hwnd: HWND, settings: &AppSettings) {
     if settings.enable_global_hotkey {
         let _ = RegisterHotKey(hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT, 0x55); // 'U'
     }
-    KillTimer(hwnd, TIMER_REFRESH);
+    arm_refresh_timer(hwnd, settings);
+}
+
+unsafe fn arm_refresh_timer(hwnd: HWND, settings: &AppSettings) {
     let ms = settings.refresh_interval_minutes.clamp(1, 60) * 60_000;
     SetTimer(hwnd, TIMER_REFRESH, ms, None);
 }
 
-fn trigger_refresh(hwnd: HWND, settings_changed: bool) {
+fn trigger_refresh(hwnd: HWND, trigger: RefreshTrigger) {
     let (settings_clone, results_clone) = {
         let mut st = app().lock().unwrap_or_else(|e| e.into_inner());
-        if !st.refresh.request(settings_changed) {
+        if !st.refresh.request(trigger == RefreshTrigger::SettingsChanged) {
             return;
         }
         (st.settings.clone(), st.results.clone())
     };
+    if trigger != RefreshTrigger::Timer {
+        unsafe { arm_refresh_timer(hwnd, &settings_clone) };
+    }
     flyout::update_data(&settings_clone, &results_clone, true);
 
     let hwnd_num = hwnd as usize;
@@ -326,11 +340,11 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
 unsafe fn handle_action(hwnd: HWND, act: usize) {
     match act {
-        ACT_REFRESH => trigger_refresh(hwnd, false),
+        ACT_REFRESH => trigger_refresh(hwnd, RefreshTrigger::Requested),
         ACT_RECHECK_AUTH => {
             app().lock().unwrap_or_else(|e| e.into_inner()).claude_credentials_modified =
                 providers::claude_credentials_modified();
-            trigger_refresh(hwnd, true);
+            trigger_refresh(hwnd, RefreshTrigger::SettingsChanged);
         }
         ACT_OPEN_SETTINGS => {
             let (s, r) = {
@@ -377,7 +391,7 @@ unsafe fn handle_action(hwnd: HWND, act: usize) {
             if act == ACT_TOGGLE_COMPACT {
                 flyout::update_data(&s, &r, refreshing);
             } else {
-                trigger_refresh(hwnd, true);
+                trigger_refresh(hwnd, RefreshTrigger::SettingsChanged);
             }
         }
         ACT_QUIT => {
@@ -437,7 +451,7 @@ unsafe extern "system" fn main_wnd_proc(
             update_tray_icon(hwnd, false);
             flyout::update_data(&fresh, &r, refr);
             if wparam != 0 {
-                trigger_refresh(hwnd, true);
+                trigger_refresh(hwnd, RefreshTrigger::SettingsChanged);
             }
             0
         }
@@ -447,12 +461,13 @@ unsafe extern "system" fn main_wnd_proc(
                 let Some(result) = st.completed.take() else { return 0 };
                 if st.refresh.finish() {
                     drop(st);
-                    trigger_refresh(hwnd, false);
+                    trigger_refresh(hwnd, RefreshTrigger::Requested);
                     return 0;
                 }
                 st.results = result;
                 (st.settings.clone(), st.results.clone())
             };
+            history::record(&r);
             update_tray_icon(hwnd, false);
             flyout::update_data(&s, &r, false);
             // Results only: the settings window owns its settings and saves them itself. Pushing
@@ -463,7 +478,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_TIMER => {
             if wparam == TIMER_REFRESH {
-                trigger_refresh(hwnd, false);
+                trigger_refresh(hwnd, RefreshTrigger::Timer);
             } else if wparam == TIMER_TICK {
                 // Fallback: if the worker's WM_REFRESH_DONE post was lost (e.g. full queue),
                 // consume the pending result here so `refresh.running` cannot get stuck.
@@ -481,7 +496,7 @@ unsafe extern "system" fn main_wnd_proc(
                 };
                 flyout::update_data(&s, &r, refr);
                 if claude_changed {
-                    trigger_refresh(hwnd, true);
+                    trigger_refresh(hwnd, RefreshTrigger::SettingsChanged);
                 }
             }
             0
@@ -562,7 +577,7 @@ fn main() {
         update_tray_icon(hwnd, true);
         apply_hotkey_and_timer(hwnd, &settings);
         SetTimer(hwnd, TIMER_TICK, 30_000, None);
-        trigger_refresh(hwnd, false);
+        trigger_refresh(hwnd, RefreshTrigger::Requested);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {

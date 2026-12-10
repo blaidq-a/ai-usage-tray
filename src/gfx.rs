@@ -169,10 +169,11 @@ impl ThemeColors {
     }
 }
 
-pub fn bar_color_for_remaining(rem_pct: f64, th: &ThemeColors) -> u32 {
+/// Low remaining is red/amber; a bucket burning faster than its window turns amber early.
+pub fn bar_color_for_remaining(rem_pct: f64, ahead_of_pace: bool, th: &ThemeColors) -> u32 {
     if rem_pct <= 10.0 {
         th.red
-    } else if rem_pct <= 25.0 {
+    } else if rem_pct <= 25.0 || ahead_of_pace {
         th.amber
     } else {
         th.bar_fill
@@ -895,6 +896,50 @@ impl Canvas {
         }
     }
 
+    pub fn draw_sparkline(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        pts: &[(f32, f32)],
+        color: u32,
+        th: &ThemeColors,
+    ) {
+        if pts.len() < 2 || w <= 2.0 || h <= 2.0 {
+            return;
+        }
+        let pad_x = 2.5_f32;
+        let pad_top = 3.0_f32;
+        let pad_bot = 2.5_f32;
+        let px0 = x + pad_x;
+        let pw = (w - pad_x * 2.0).max(1.0);
+        let py_top = y + pad_top;
+        let py_bot = y + h - pad_bot;
+        let ph = (py_bot - py_top).max(1.0);
+
+        self.draw_line(x, py_bot, x + w, py_bot, th.border_subtle, 1.0);
+
+        let mut screen: Vec<(f32, f32)> = Vec::with_capacity(pts.len());
+        for &(nx, ny) in pts {
+            let cx = if nx.is_finite() { nx.clamp(0.0, 1.0) } else { 0.0 };
+            let cy = if ny.is_finite() { ny.clamp(0.0, 1.0) } else { 0.0 };
+            screen.push((px0 + cx * pw, py_bot - cy * ph));
+        }
+
+        let mut poly: Vec<(f32, f32)> = Vec::with_capacity(screen.len() + 2);
+        poly.push((screen[0].0, py_bot));
+        poly.extend_from_slice(&screen);
+        poly.push((screen[screen.len() - 1].0, py_bot));
+        self.fill_polygon(&poly, with_alpha(color, 40));
+
+        self.draw_polyline(&screen, color, 1.5);
+
+        if let Some(&(lx, ly)) = screen.last() {
+            self.fill_circle(lx, ly, 2.5, color);
+        }
+    }
+
     pub fn draw_toggle(&self, x: f32, y: f32, checked: bool, hover: bool, th: &ThemeColors) {
         let w = 38.0;
         let h = 21.0;
@@ -996,7 +1041,7 @@ pub fn create_tray_icon(results: &[ProviderUsage], settings: &AppSettings) -> HI
                             7.0,
                             h0,
                             2.0,
-                            bar_color_for_remaining(rem0, &th),
+                            bar_color_for_remaining(rem0, false, &th),
                         );
                     }
                     c.fill_round_rect(18.0, 7.0, 7.0, 18.0, 2.0, rgb(42, 46, 58));
@@ -1007,7 +1052,7 @@ pub fn create_tray_icon(results: &[ProviderUsage], settings: &AppSettings) -> HI
                             7.0,
                             h1,
                             2.0,
-                            bar_color_for_remaining(rem1, &th),
+                            bar_color_for_remaining(rem1, false, &th),
                         );
                     }
                 }

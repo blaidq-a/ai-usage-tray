@@ -1,14 +1,17 @@
+use crate::fsutil::{atomic_write_app_file, atomic_write_if, prepare_app_dir};
 use crate::i18n;
 use crate::models::{
-    local_app_data, settings_dir, user_home, AppSettings, ProviderUsage, UsageBucket,
+    local_app_data, settings_dir, user_home, AppSettings, ProviderUsage, UsageBucket, PROVIDER_IDS,
 };
 use crate::scanner;
 use crate::winhttp::https_request;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
-use std::ffi::c_void;
+use std::ffi::{c_void, OsStr, OsString};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -22,14 +25,12 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
-    CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
-    STARTF_USESTDHANDLES, STARTUPINFOW,
+    CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsWindowVisible, GWL_STYLE,
 };
-
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 #[repr(C)]
 struct SecAttr {
@@ -75,6 +76,13 @@ extern "system" {
 
 #[link(name = "kernel32")]
 extern "system" {
+    fn CompareStringOrdinal(
+        string1: *const u16,
+        count1: i32,
+        string2: *const u16,
+        count2: i32,
+        ignore_case: i32,
+    ) -> i32;
     fn CreatePipe(
         h_read_pipe: *mut HANDLE,
         h_write_pipe: *mut HANDLE,
@@ -106,11 +114,6 @@ extern "system" {
     ) -> i32;
     fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> i32;
     fn TerminateJobObject(h_job: HANDLE, u_exit_code: u32) -> i32;
-    fn MoveFileExW(
-        lp_existing_file_name: *const u16,
-        lp_new_file_name: *const u16,
-        dw_flags: u32,
-    ) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -352,8 +355,7 @@ fn claude_last_good_path() -> PathBuf {
 
 fn save_claude_last_good(account: Option<u64>, u: &ProviderUsage) {
     if let Ok(json) = serde_json::to_string(&SavedClaudeQuota::from_usage(account, u)) {
-        let _ = fs::create_dir_all(settings_dir());
-        let _ = atomic_write_file(&claude_last_good_path(), &json);
+        let _ = atomic_write_app_file(&claude_last_good_path(), json.as_bytes());
     }
 }
 
@@ -426,11 +428,7 @@ pub fn open_https_url(url: &str) {
 }
 
 pub fn launch_claude_login() -> std::io::Result<Child> {
-    Command::new("cmd.exe")
-        .args(["/D", "/C", "claude auth login"])
-        .current_dir(user_home())
-        .creation_flags(CREATE_NEW_CONSOLE)
-        .spawn()
+    launch_login("claude", &["auth", "login"])
 }
 
 pub fn launch_cli_login(id: &str) {
@@ -439,31 +437,18 @@ pub fn launch_cli_login(id: &str) {
             let _ = launch_claude_login();
         }
         "antigravity" => {
-            if let Some(agy) = find_agy_exe() {
-                // raw_arg: std's quoting would turn the inner quotes into \" which cmd.exe
-                // doesn't understand, breaking paths with spaces.
-                let _ = Command::new("cmd")
-                    .arg("/K")
-                    .raw_arg(format!("\"\"{}\" login\"", agy.display()))
-                    .spawn();
-            } else {
+            if launch_login("agy", &["login"]).is_err() {
                 open_https_url("https://antigravity.google");
             }
         }
         "codex" => {
-            let _ = Command::new("cmd")
-                .args(["/K", "codex login"])
-                .spawn();
+            let _ = launch_login("codex", &["login"]);
         }
         "copilot" => {
-            let _ = Command::new("cmd")
-                .args(["/K", "gh auth login"])
-                .spawn();
+            let _ = launch_login("gh", &["auth", "login"]);
         }
         "gemini" => {
-            let _ = Command::new("cmd")
-                .args(["/K", "gemini"])
-                .spawn();
+            let _ = launch_login("gemini", &[]);
         }
         "cursor" => open_https_url("https://cursor.com/settings"),
         "openrouter" => open_https_url("https://openrouter.ai/settings/keys"),
@@ -471,20 +456,182 @@ pub fn launch_cli_login(id: &str) {
     }
 }
 
+fn resolve_cli(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".into());
+    let app = std::env::current_exe().ok()?;
+    let current = std::env::current_dir().ok()?;
+    let excluded = [app.parent()?.canonicalize().ok()?, current.canonicalize().ok()?];
+    // Known per-user install locations win over PATH, so a shim planted in a writable
+    // PATH directory cannot shadow the real CLI during automatic quota refreshes.
+    resolve_installed_cli(name, &user_home(), &local_app_data(), &excluded)
+        .or_else(|| resolve_on_path(name, &path, &extensions, &excluded))
+}
+
+fn resolve_installed_cli(name: &str, home: &Path, local: &Path, excluded: &[PathBuf]) -> Option<PathBuf> {
+    let locations: &[(&Path, &str)] = match name {
+        "agy" => &[
+            (local, r"agy\bin\agy.exe"),
+            (home, r".local\bin\agy.exe"),
+            (home, r".agy\bin\agy.exe"),
+        ],
+        "claude" => &[
+            (home, r".local\bin\claude.exe"),
+            (local, r"Programs\claude\claude.exe"),
+        ],
+        _ => return None,
+    };
+    locations.iter().map(|(dir, suffix)| dir.join(suffix))
+        .find(|candidate| valid_cli_candidate(candidate, excluded))
+}
+
+fn is_excluded_cli_dir(dir: &Path, excluded: &[PathBuf]) -> bool {
+    excluded.iter().any(|skip| dir.to_string_lossy().eq_ignore_ascii_case(&skip.to_string_lossy()))
+}
+
+fn valid_cli_candidate(path: &Path, excluded: &[PathBuf]) -> bool {
+    path.is_absolute() && path.canonicalize().is_ok_and(|target| {
+        target.parent().is_some_and(|dir| !is_excluded_cli_dir(dir, excluded)) && target.is_file()
+    })
+}
+
+fn resolve_on_path(name: &str, path: &OsStr, extensions: &str, excluded: &[PathBuf]) -> Option<PathBuf> {
+    let extensions: Vec<_> = extensions.split(';').filter_map(|ext| {
+        [".exe", ".cmd", ".bat"].into_iter().find(|supported| supported.eq_ignore_ascii_case(ext))
+    }).collect();
+    for dir in std::env::split_paths(path).filter(|dir| dir.is_absolute()) {
+        let Ok(resolved) = dir.canonicalize() else { continue };
+        if is_excluded_cli_dir(&resolved, excluded) {
+            continue;
+        }
+        for ext in &extensions {
+            let candidate = dir.join(format!("{name}{ext}"));
+            if valid_cli_candidate(&candidate, excluded) {
+                // cmd.exe and batch shims need the original Win32 path. Canonicalization may add a verbatim prefix.
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+const SHIM_ENV: &str = "AIUT_SHIM";
+const NO_CWD_SEARCH_ENV: &str = "NoDefaultCurrentDirectoryInExePath";
+
+fn cli_invocation(path: &Path, args: &[&str]) -> io::Result<(PathBuf, Option<String>)> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "unsafe CLI command");
+    if !path.is_absolute() {
+        return Err(invalid());
+    }
+    let extension = path.extension().and_then(OsStr::to_str).unwrap_or_default();
+    if extension.eq_ignore_ascii_case("exe") {
+        return Ok((path.to_path_buf(), None));
+    }
+    if !["cmd", "bat"].iter().any(|ext| extension.eq_ignore_ascii_case(ext)) {
+        return Err(invalid());
+    }
+    let system_root = std::env::var_os("SystemRoot").map(PathBuf::from).ok_or_else(invalid)?;
+    if !system_root.is_absolute() {
+        return Err(invalid());
+    }
+    // All callers pass constant CLI arguments. Only the script path comes from PATH.
+    if path.as_os_str().encode_wide().any(|unit| matches!(unit, 0 | 10 | 13 | 34))
+        || args.iter().any(|arg| arg.is_empty() || !arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || b"-_./:".contains(&b)
+        }))
+    {
+        return Err(invalid());
+    }
+    let mut command = format!("/d /s /v:off /c \"\"%{SHIM_ENV}%\"");
+    for arg in args {
+        command.push(' ');
+        command.push_str(arg);
+    }
+    command.push('"');
+    Ok((system_root.join("System32").join("cmd.exe"), Some(command)))
+}
+
+fn cli_environment(shim_path: Option<&Path>) -> Vec<u16> {
+    let mut vars: Vec<_> = std::env::vars_os().filter(|(key, _)| {
+        let key = key.to_string_lossy();
+        !key.eq_ignore_ascii_case(NO_CWD_SEARCH_ENV)
+            && !(shim_path.is_some() && key.eq_ignore_ascii_case(SHIM_ENV))
+    }).collect();
+    vars.push((NO_CWD_SEARCH_ENV.into(), "1".into()));
+    if let Some(path) = shim_path {
+        vars.push((SHIM_ENV.into(), path.as_os_str().to_owned()));
+    }
+    // Windows requires the block sorted case-insensitively by ordinal (CompareStringOrdinal with
+    // ignore-case), which differs from Rust's Unicode to_uppercase for characters such as 'ß'.
+    let mut keyed: Vec<(Vec<u16>, (std::ffi::OsString, std::ffi::OsString))> = vars
+        .into_iter()
+        .map(|var| (var.0.encode_wide().collect(), var))
+        .collect();
+    keyed.sort_by(|(a, _), (b, _)| env_key_order(a, b));
+    let vars = keyed.into_iter().map(|(_, var)| var);
+    let mut block = Vec::new();
+    for (key, value) in vars {
+        block.extend(key.encode_wide().chain([b'=' as u16]).chain(value.encode_wide()).chain([0]));
+    }
+    block.push(0);
+    block
+}
+
+fn env_key_order(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    let result = unsafe {
+        CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
+    };
+    match result {
+        1 => std::cmp::Ordering::Less,
+        3 => std::cmp::Ordering::Greater,
+        2 => std::cmp::Ordering::Equal,
+        _ => a.cmp(b),
+    }
+}
+
+fn launch_login(name: &str, args: &[&str]) -> io::Result<Child> {
+    let path = resolve_cli(name).ok_or(io::ErrorKind::NotFound)?;
+    let (application, shim) = cli_invocation(&path, args)?;
+    let mut command = Command::new(application);
+    if let Some(shim) = shim {
+        command.env(SHIM_ENV, &path).raw_arg(shim);
+    } else {
+        command.args(args);
+    }
+    command
+        .env(NO_CWD_SEARCH_ENV, "1")
+        .current_dir(prepare_app_dir(&settings_dir(), &local_app_data())?)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+}
+
 /// Runs a CLI binary on an isolated invisible Win32 desktop + Job Object so neither the binary
 /// nor ANY of its child/grandchild processes (like `agy --bg-updater` -> `conhost.exe`) can EVER
 /// flash a black console window or disrupt fullscreen games.
-fn run_silent_cli(exe: &str, args: &[&str], timeout_secs: u64) -> Result<(i32, String, String), String> {
-    let cwd = settings_dir();
-    let _ = fs::create_dir_all(&cwd);
+fn run_silent_cli(exe: &Path, args: &[&str], timeout_secs: u64) -> Result<(i32, String, String), String> {
+    let cwd = prepare_app_dir(&settings_dir(), &local_app_data()).map_err(|e| e.to_string())?;
+    run_silent_cli_in(exe, args, timeout_secs, &cwd)
+}
 
-    let mut cmd_str = quote_win_arg(exe);
-    for a in args {
-        cmd_str.push(' ');
-        cmd_str.push_str(&quote_win_arg(a));
+fn run_silent_cli_in(exe: &Path, args: &[&str], timeout_secs: u64, cwd: &Path) -> Result<(i32, String, String), String> {
+    let (application, shim) = cli_invocation(exe, args).map_err(|e| e.to_string())?;
+
+    let mut command = OsString::from("\"");
+    command.push(&application);
+    command.push("\"");
+    let environment = cli_environment(shim.as_ref().map(|_| exe));
+    if let Some(shim) = shim {
+        command.push(" ");
+        command.push(shim);
+    } else {
+        for arg in args {
+            command.push(" ");
+            command.push(quote_win_arg(arg));
+        }
     }
-    let mut cmd_w = to_wide_z(&cmd_str);
-    let cwd_w = to_wide_z(&cwd.to_string_lossy());
+    let app_w: Vec<_> = application.as_os_str().encode_wide().chain([0]).collect();
+    let mut cmd_w: Vec<_> = command.encode_wide().chain([0]).collect();
+    let cwd_w: Vec<_> = cwd.as_os_str().encode_wide().chain([0]).collect();
     let mut desk_w = to_wide_z("WinSta0\\AIUsageTray_HiddenDesk");
     let use_hidden_desk = ensure_hidden_desktop();
 
@@ -542,13 +689,13 @@ fn run_silent_cli(exe: &str, args: &[&str], timeout_secs: u64) -> Result<(i32, S
 
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let created = CreateProcessW(
-            ptr::null(),
+            app_w.as_ptr(),
             cmd_w.as_mut_ptr(),
             ptr::null(),
             ptr::null(),
             1, // bInheritHandles = TRUE
-            DETACHED_PROCESS | CREATE_SUSPENDED,
-            ptr::null(),
+            CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            environment.as_ptr().cast(),
             cwd_w.as_ptr(),
             &si,
             &mut pi,
@@ -568,20 +715,30 @@ fn run_silent_cli(exe: &str, args: &[&str], timeout_secs: u64) -> Result<(i32, S
             return Err("CreateProcessW failed".to_string());
         }
 
-        // Attach to a Job Object with KILL_ON_JOB_CLOSE | ACTIVE_PROCESS (limit=1) so the kernel
-        // physically blocks agy.exe from spawning ANY child processes (--bg-updater, --version, conhost.exe).
+        // A shim needs child processes. Keep the whole process tree bounded and in the job.
         let h_job = CreateJobObjectW(ptr::null(), ptr::null());
-        if !h_job.is_null() {
-            let mut info: JobExtendedLimitInfo = std::mem::zeroed();
-            info.basic.limit_flags = 0x2000 | 0x0008; // KILL_ON_JOB_CLOSE | ACTIVE_PROCESS
-            info.basic.active_process_limit = 1;
-            let _ = SetInformationJobObject(
+        let mut info: JobExtendedLimitInfo = std::mem::zeroed();
+        info.basic.limit_flags = 0x2000 | 0x0008; // KILL_ON_JOB_CLOSE | ACTIVE_PROCESS
+        info.basic.active_process_limit = 16;
+        if h_job.is_null()
+            || SetInformationJobObject(
                 h_job,
                 9, // JobObjectExtendedLimitInformation
                 &info as *const _ as *const c_void,
                 std::mem::size_of::<JobExtendedLimitInfo>() as u32,
-            );
-            let _ = AssignProcessToJobObject(h_job, pi.hProcess);
+            ) == 0
+            || AssignProcessToJobObject(h_job, pi.hProcess) == 0
+        {
+            let err = io::Error::last_os_error();
+            TerminateProcess(pi.hProcess, 1);
+            if !h_job.is_null() {
+                CloseHandle(h_job);
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            CloseHandle(out_rd);
+            CloseHandle(err_rd);
+            return Err(format!("Could not configure CLI job: {err}"));
         }
 
         ResumeThread(pi.hThread);
@@ -615,19 +772,13 @@ fn run_silent_cli(exe: &str, args: &[&str], timeout_secs: u64) -> Result<(i32, S
         let mut exit_code: u32 = 1;
         let timed_out = wait_res != 0; // WAIT_OBJECT_0 == 0
         if timed_out {
-            if !h_job.is_null() {
-                TerminateJobObject(h_job, 1);
-            } else {
-                TerminateProcess(pi.hProcess, 1);
-            }
+            TerminateJobObject(h_job, 1);
         } else {
             GetExitCodeProcess(pi.hProcess, &mut exit_code);
         }
 
         // Closing h_job cleanly terminates any lingering bg-updater child processes
-        if !h_job.is_null() {
-            CloseHandle(h_job);
-        }
+        CloseHandle(h_job);
         CloseHandle(pi.hProcess);
 
         let stdout = out_t.join().unwrap_or_default();
@@ -638,28 +789,6 @@ fn run_silent_cli(exe: &str, args: &[&str], timeout_secs: u64) -> Result<(i32, S
             Ok((exit_code as i32, stdout, stderr))
         }
     }
-}
-
-pub fn find_agy_exe() -> Option<PathBuf> {
-    let candidates = [
-        local_app_data().join("agy").join("bin").join("agy.exe"),
-        user_home().join(".local").join("bin").join("agy.exe"),
-        user_home().join(".agy").join("bin").join("agy.exe"),
-    ];
-    for c in candidates {
-        if c.exists() {
-            return Some(c);
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in path_var.split(';') {
-            let p = PathBuf::from(dir).join("agy.exe");
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-    None
 }
 
 fn parse_iso_utc(s: &str) -> Option<DateTime<Utc>> {
@@ -694,48 +823,6 @@ fn parse_claude_plan(sub: &str, tier: &str) -> Option<String> {
     }
 }
 
-fn atomic_write_file(path: &Path, content: &str) -> bool {
-    let fname = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("credentials.json");
-    let tmp = path.with_file_name(format!("{}.aiusagetray.tmp", fname));
-    if fs::write(&tmp, content).is_err() {
-        return false;
-    }
-    let tmp_w = to_wide_z(&tmp.to_string_lossy());
-    let dst_w = to_wide_z(&path.to_string_lossy());
-    // MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_WRITE_THROUGH (0x8)
-    let ok = unsafe { MoveFileExW(tmp_w.as_ptr(), dst_w.as_ptr(), 0x0000_0001 | 0x0000_0008) };
-    if ok == 0 {
-        let _ = fs::remove_file(&tmp);
-        false
-    } else {
-        true
-    }
-}
-
-fn find_claude_exe() -> Option<PathBuf> {
-    let candidates = [
-        user_home().join(".local").join("bin").join("claude.exe"),
-        local_app_data().join("Programs").join("claude").join("claude.exe"),
-    ];
-    for c in candidates {
-        if c.exists() {
-            return Some(c);
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in path_var.split(';') {
-            let p = PathBuf::from(dir).join("claude.exe");
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
 struct ClaudeCredentials {
     token: String,
     refresh_token: Option<String>,
@@ -744,15 +831,31 @@ struct ClaudeCredentials {
     plan: Option<String>,
 }
 
+const MAX_CREDENTIALS_BYTES: u64 = 1024 * 1024;
+
+/// Reads a credentials file, refusing anything larger than `MAX_CREDENTIALS_BYTES`.
+fn read_credentials_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(MAX_CREDENTIALS_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CREDENTIALS_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "credentials file too large"));
+    }
+    Ok(bytes)
+}
+
 impl ClaudeCredentials {
     fn read(path: &Path) -> std::io::Result<Option<Self>> {
-        let raw = fs::read_to_string(path)?;
-        let json: Value = serde_json::from_str(&raw)?;
-        let oauth = json.get("claudeAiOauth").unwrap_or(&json);
+        let json: Value = serde_json::from_slice(&read_credentials_file(path)?)?;
+        Ok(Self::from_document(&json))
+    }
+
+    fn from_document(json: &Value) -> Option<Self> {
+        let oauth = json.get("claudeAiOauth").unwrap_or(json);
         let field = |key| oauth.get(key).and_then(Value::as_str).unwrap_or("").trim();
         let token = field("accessToken");
         if token.is_empty() {
-            return Ok(None);
+            return None;
         }
         let refresh = field("refreshToken");
         let account = field("accountUuid");
@@ -762,18 +865,18 @@ impl ClaudeCredentials {
         } else {
             (account, field("organizationUuid")).hash(&mut hasher);
         }
-        Ok(Some(Self {
+        Some(Self {
             token: token.to_string(),
             refresh_token: if refresh.is_empty() { None } else { Some(refresh.to_string()) },
             expires_at_ms: oauth.get("expiresAt").and_then(Value::as_i64).filter(|ms| *ms > 0),
             account: hasher.finish(),
             plan: parse_claude_plan(field("subscriptionType"), field("rateLimitTier")),
-        }))
+        })
     }
 
-    fn is_expired(&self) -> bool {
-        self.expires_at_ms
-            .is_some_and(|ms| ms <= Utc::now().timestamp_millis() + 60_000)
+    fn same_refresh(&self, other: &Self) -> bool {
+        self.account == other.account && self.refresh_token == other.refresh_token
+            && self.token == other.token && self.expires_at_ms == other.expires_at_ms
     }
 
     /// Silently refreshes an expired Claude OAuth accessToken without requiring `claude login`.
@@ -781,11 +884,10 @@ impl ClaudeCredentials {
     /// `refresh_token` grant and preserves all other fields in `~/.claude/.credentials.json`.
     fn refresh_and_save(&self, path: &Path) -> Option<Self> {
         if !is_fullscreen_game_active() {
-            if let Some(claude_exe) = find_claude_exe() {
-                let exe_str = claude_exe.to_string_lossy().to_string();
-                let _ = run_silent_cli(&exe_str, &["auth", "status"], 10);
+            if let Some(claude_exe) = resolve_cli("claude") {
+                let _ = run_silent_cli(&claude_exe, &["auth", "status"], 10);
                 if let Ok(Some(fresh)) = Self::read(path) {
-                    if fresh.token != self.token && !fresh.is_expired() {
+                    if !self.same_refresh(&fresh) {
                         return Some(fresh);
                     }
                 }
@@ -831,31 +933,32 @@ impl ClaudeCredentials {
             .get("expires_in")
             .and_then(Value::as_i64)
             .unwrap_or(28800);
-        let new_expires_ms = Utc::now().timestamp_millis() + expires_in * 1000;
+        let new_expires_ms = Utc::now().timestamp_millis().saturating_add(expires_in.saturating_mul(1000));
+        self.save_refreshed(path, new_access, new_refresh, new_expires_ms)
+    }
 
-        // Guard against account switches or concurrent token rotation while the HTTP call was in flight.
-        let current = Self::read(path).ok().flatten()?;
-        if current.account != self.account || current.refresh_token.as_deref() != Some(rt) {
+    fn save_refreshed(&self, path: &Path, access: &str, refresh: Option<&str>, expires_ms: i64) -> Option<Self> {
+        let original = read_credentials_file(path).ok()?;
+        let mut doc: Value = serde_json::from_slice(&original).ok()?;
+        let current = Self::from_document(&doc)?;
+        if !self.same_refresh(&current) {
             return Some(current);
         }
-
-        let raw = fs::read_to_string(path).ok()?;
-        let mut doc: Value = serde_json::from_str(&raw).ok()?;
         let target = if doc.get("claudeAiOauth").and_then(Value::as_object).is_some() {
             doc.get_mut("claudeAiOauth").and_then(Value::as_object_mut)?
         } else {
             doc.as_object_mut()?
         };
-        target.insert("accessToken".to_string(), Value::String(new_access.to_string()));
-        target.insert("expiresAt".to_string(), Value::Number(new_expires_ms.into()));
-        if let Some(nr) = new_refresh {
-            target.insert("refreshToken".to_string(), Value::String(nr.to_string()));
+        target.insert("accessToken".to_string(), Value::String(access.to_string()));
+        target.insert("expiresAt".to_string(), Value::Number(expires_ms.into()));
+        if let Some(refresh) = refresh {
+            target.insert("refreshToken".to_string(), Value::String(refresh.to_string()));
         }
 
         let serialized = serde_json::to_string_pretty(&doc).ok()?;
-        if !atomic_write_file(path, &serialized) {
-            return None;
-        }
+        // Recheck the exact document after syncing the temp file, immediately before replacement.
+        // An external process can still replace the file between this read and the Win32 rename.
+        atomic_write_if(path, serialized.as_bytes(), || Ok(read_credentials_file(path)? == original)).ok()?;
         Self::read(path).ok().flatten()
     }
 
@@ -880,10 +983,9 @@ impl ClaudeCredentials {
 }
 
 fn fetch_claude(settings: &AppSettings) -> ProviderUsage {
+    let local_stats = settings.show_local_stats.then(|| scanner::scan_claude_usage(7));
     let mut usage = fetch_claude_quota();
-    if settings.show_local_stats {
-        usage.local_stats = Some(scanner::scan_claude_usage(7));
-    }
+    usage.local_stats = local_stats;
     usage
 }
 
@@ -940,15 +1042,16 @@ fn fetch_claude_quota() -> ProviderUsage {
     if resp.as_ref().is_ok_and(|r| r.as_ref().is_none_or(|r| matches!(r.status, 401 | 403))) {
         let mut updated = false;
         if let Ok(Some(new)) = read_credentials() {
-            if (new.token != credentials.token || new.expires_at_ms != credentials.expires_at_ms)
-                && !new.is_expired()
-            {
+            if !credentials.same_refresh(&new) {
                 credentials = new;
                 updated = true;
             }
         }
         if !updated {
-            if let Some(refreshed) = credentials.refresh_and_save(&cred_path) {
+            let refreshed = credentials.refresh_and_save(&cred_path).or_else(|| {
+                read_credentials().ok().flatten().filter(|new| !credentials.same_refresh(new))
+            });
+            if let Some(refreshed) = refreshed {
                 credentials = refreshed;
                 updated = true;
             }
@@ -1083,7 +1186,7 @@ fn fetch_antigravity(settings: &AppSettings) -> ProviderUsage {
         }
     }
 
-    let Some(agy_path) = find_agy_exe() else {
+    let Some(agy_path) = resolve_cli("agy") else {
         if settings.antigravity_has_manual_data {
             return apply_antigravity_manual(u, settings);
         }
@@ -1099,8 +1202,7 @@ fn fetch_antigravity(settings: &AppSettings) -> ProviderUsage {
     };
     u.is_detected_locally = true;
 
-    let exe_str = agy_path.to_string_lossy().to_string();
-    match run_silent_cli(&exe_str, &["-p", "/usage", "--print-timeout", "25s"], 28) {
+    match run_silent_cli(&agy_path, &["-p", "/usage", "--print-timeout", "25s"], 28) {
         Ok((_code, stdout, stderr)) => {
             let combined = format!("{}\n{}", stdout, stderr);
             let mut parsed_buckets: Vec<UsageBucket> = Vec::new();
@@ -1479,7 +1581,9 @@ fn fetch_copilot(settings: &AppSettings) -> ProviderUsage {
 
     let mut token = settings.token_for("copilot");
     if token.is_empty() {
-        if let Ok((0, stdout, _)) = run_silent_cli("gh", &["auth", "token"], 8) {
+        if let Some((0, stdout, _)) = resolve_cli("gh")
+            .and_then(|gh| run_silent_cli(&gh, &["auth", "token"], 8).ok())
+        {
             token = stdout.trim().to_string();
         }
     }
@@ -1767,14 +1871,20 @@ fn fetch_single_raw(id: &str, settings: &AppSettings) -> ProviderUsage {
     }
 }
 
-pub fn fetch_all_enabled(settings: &AppSettings) -> Vec<ProviderUsage> {
-    let ids: Vec<String> = settings
-        .providers
-        .iter()
-        .filter(|p| p.enabled)
-        .map(|p| p.id.clone())
-        .collect();
+fn enabled_provider_ids(settings: &AppSettings) -> Vec<&'static str> {
+    let mut ids = Vec::new();
+    for provider in settings.providers.iter().filter(|p| p.enabled) {
+        if let Some(id) = PROVIDER_IDS.into_iter().find(|id| id.eq_ignore_ascii_case(&provider.id)) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
 
+pub fn fetch_all_enabled(settings: &AppSettings) -> Vec<ProviderUsage> {
+    let ids = enabled_provider_ids(settings);
     std::thread::scope(|s| {
         let handles: Vec<_> = ids
             .iter()
@@ -1790,6 +1900,193 @@ pub fn fetch_all_enabled(settings: &AppSettings) -> Vec<ProviderUsage> {
 #[cfg(test)]
 mod claude_tests {
     use super::*;
+
+    #[test]
+    fn env_block_uses_windows_ordinal_ignore_case_order() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(env_key_order(&w("path"), &w("PATH")), std::cmp::Ordering::Equal);
+        assert_eq!(env_key_order(&w("APPDATA"), &w("path")), std::cmp::Ordering::Less);
+        // Rust's to_uppercase turns 'ß' into "SS" (before 'Z'); Windows ordinal order puts it after.
+        assert_eq!(env_key_order(&w("Z"), &w("\u{df}")), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn claude_refresh_keeps_newer_tokens_and_accounts_from_disk() {
+        let path = std::env::temp_dir().join(format!("ai-tray-refresh-cas-{}.json", std::process::id()));
+        let document = |account: &str, access: &str, refresh: &str| serde_json::json!({
+            "claudeAiOauth": {
+                "accountUuid": account, "accessToken": access, "refreshToken": refresh,
+            },
+            "unrelated": "preserved",
+        }).to_string();
+        fs::write(&path, document("first", "start", "initial")).unwrap();
+        let start = ClaudeCredentials::read(&path).unwrap().unwrap();
+        for (account, access, refresh) in [
+            ("first", "rotated", "changed"),
+            ("second", "other-account", "initial"),
+            ("first", "access-only", "initial"),
+        ] {
+            let newer = document(account, access, refresh);
+            fs::write(&path, &newer).unwrap();
+            let result = start.save_refreshed(&path, "stale", Some("stale"), 1000).unwrap();
+            assert_eq!(result.token, access);
+            assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+        }
+        fs::write(&path, document("first", "start", "initial")).unwrap();
+        let saved = start.save_refreshed(&path, "renewed", Some("fresh"), 12345).unwrap();
+        assert_eq!(saved.token, "renewed");
+        assert_eq!(saved.refresh_token.as_deref(), Some("fresh"));
+        assert_eq!(saved.expires_at_ms, Some(12345));
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap()["unrelated"], "preserved");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn provider_refresh_filters_unknown_and_disabled_ids_and_deduplicates() {
+        let settings = AppSettings {
+            providers: [("codex", false), ("unknown", true), ("CLAUDE", true), ("claude", true),
+                ("codex", true), ("gemini", false), ("antigravity", true), ("CODEX", true)]
+                .into_iter().map(|(id, enabled)| crate::models::ProviderConfig {
+                    id: id.into(), enabled, token: String::new(),
+                }).collect(),
+            ..Default::default()
+        };
+        assert_eq!(enabled_provider_ids(&settings), ["claude", "codex", "antigravity"]);
+    }
+
+    #[test]
+    fn resolver_uses_only_allowed_path_directories_and_extensions() {
+        let root = std::env::temp_dir().join(format!("ai-tray-path-{}", std::process::id()));
+        let [app, current, allowed] = ["app", "current", "path"].map(|name| root.join(name));
+        for (dir, files) in [
+            (&app, &["agy.exe"][..]), (&current, &["agy.exe"][..]),
+            (&allowed, &["agy.exe", "agy.cmd", "agy.com"][..]),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            for file in files {
+                fs::write(dir.join(file), b"").unwrap();
+            }
+        }
+        let path = std::env::join_paths([Path::new(""), Path::new("."), &app, &current, &allowed]).unwrap();
+        let safe = [app.canonicalize().unwrap(), current.canonicalize().unwrap()];
+        assert_eq!(resolve_on_path("agy", &path, ".COM;.CMD;.EXE", &safe), Some(allowed.join("agy.cmd")));
+        assert_eq!(resolve_on_path("agy", &path, ".EXE;.CMD", &safe), Some(allowed.join("agy.exe")));
+        assert_eq!(resolve_on_path("agy", &path, ".COM", &safe), None);
+        fs::create_dir(allowed.join("directory.exe")).unwrap();
+        assert_eq!(resolve_on_path("directory", &path, ".EXE", &safe), None);
+
+        // Windows permits unprivileged file symlinks when Developer Mode is enabled.
+        let linked = allowed.join("linked.exe");
+        match std::os::windows::fs::symlink_file(current.join("agy.exe"), &linked) {
+            Ok(()) => {
+                assert!(linked.is_file());
+                assert_eq!(resolve_on_path("linked", &path, ".EXE", &safe), None);
+            }
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!("File symlink test skipped: {e}");
+            }
+            Err(e) => panic!("could not create a file symlink: {e}"),
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fixed_cli_locations_preserve_order_and_skip_excluded_candidates() {
+        let root = std::env::temp_dir().join(format!("ai-tray-cli-locations-{}", std::process::id()));
+        let home = root.join("home");
+        let local = root.join("local");
+        let agy = [
+            local.join(r"agy\bin\agy.exe"),
+            home.join(r".local\bin\agy.exe"),
+            home.join(r".agy\bin\agy.exe"),
+        ];
+        let claude = [home.join(r".local\bin\claude.exe"), local.join(r"Programs\claude\claude.exe")];
+        for file in agy.iter().chain(&claude) {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"").unwrap();
+        }
+        for (name, candidates) in [("agy", agy.as_slice()), ("claude", claude.as_slice())] {
+            let mut excluded = Vec::new();
+            for candidate in candidates {
+                assert_eq!(resolve_installed_cli(name, &home, &local, &excluded).as_ref(), Some(candidate));
+                excluded.push(candidate.parent().unwrap().canonicalize().unwrap());
+            }
+            assert_eq!(resolve_installed_cli(name, &home, &local, &excluded), None);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn silent_shim_uses_path_for_bare_helpers_even_when_cwd_has_one() {
+        let root = std::env::temp_dir().join(format!("ai-tray-shim-search-{}", std::process::id()));
+        let cwd = prepare_app_dir(&root.join("settings"), &root).unwrap();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let shim = bin.join("cli.cmd");
+        fs::write(cwd.join("aiut-test-helper.cmd"), b"@echo from-cwd\r\n").unwrap();
+        fs::write(bin.join("aiut-test-helper.cmd"), b"@echo from-path\r\n").unwrap();
+        fs::write(&shim, concat!(
+            "@echo off\r\n",
+            "if not exist .\\aiut-test-helper.cmd exit /b 90\r\n",
+            "set \"PATH=%~dp0\"\r\n",
+            "set \"PATHEXT=.CMD\"\r\n",
+            "aiut-test-helper\r\n",
+        )).unwrap();
+        let (code, stdout, stderr) = run_silent_cli_in(&shim, &[], 10, &cwd).unwrap();
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stdout.trim(), "from-path", "{stderr}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn silent_shim_passes_static_arguments_to_a_child_from_a_percent_path() {
+        let root = std::env::temp_dir().join(format!("ai tray & %PATH% ! (shim) {}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let shim = root.join("cli.cmd");
+        fs::write(root.join("args.txt"), b"wrong\r\nauth login\r\n").unwrap();
+        fs::write(&shim, concat!(
+            "@echo off\r\n",
+            "\"%SystemRoot%\\System32\\findstr.exe\" /x /c:\"%*\" \"%~dp0args.txt\"\r\n",
+        )).unwrap();
+        let (code, stdout, stderr) = run_silent_cli(&shim, &["auth", "login"], 10).unwrap();
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stdout.trim(), "auth login", "{stderr}");
+
+        for args in [
+            &["auth", "login"][..], &["login"], &[], &["auth", "status"],
+            &["-p", "/usage", "--print-timeout", "25s"], &["auth", "token"],
+        ] {
+            assert!(cli_invocation(&shim, args).is_ok());
+        }
+        for arg in ["a&b", "a|b", "a<b", "a>b", "a^b", "%PATH%", "!PATH!", "a b", "(a)", "\"a\""] {
+            assert!(cli_invocation(&shim, &[arg]).is_err(), "accepted {arg:?}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn silent_shim_timeout_terminates_the_child() {
+        use windows_sys::Win32::System::Threading::OpenProcess;
+
+        let root = std::env::temp_dir().join(format!("ai-tray-shim-timeout-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let shim = root.join("cli.bat");
+        fs::write(&shim, concat!(
+            "@echo off\r\n",
+            "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -Command ",
+            "\"[IO.File]::WriteAllText($env:AIUT_SHIM + '.pid', $PID); Start-Sleep -Seconds 15\"\r\n",
+        )).unwrap();
+        assert_eq!(run_silent_cli(&shim, &[], 3), Err("Timeout".into()));
+        let pid = fs::read_to_string(root.join("cli.bat.pid")).unwrap().parse().unwrap();
+        // A terminated process may still have a handle, but it must be signaled.
+        let child = unsafe { OpenProcess(0x0010_0000, 0, pid) }; // SYNCHRONIZE
+        if !child.is_null() {
+            let state = unsafe { WaitForSingleObject(child, 1000) };
+            unsafe { CloseHandle(child) };
+            assert_eq!(state, 0, "shim child survived its timeout");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn expired_access_token_does_not_request_live_quota() {

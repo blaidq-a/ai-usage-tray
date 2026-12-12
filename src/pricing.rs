@@ -1,5 +1,6 @@
+use crate::fsutil::atomic_write_app_file_in;
 use crate::gfx::to_wide;
-use crate::models::settings_dir;
+use crate::models::{local_app_data, settings_dir};
 use chrono::Utc;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -30,15 +31,6 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// streaming directly into serde keeps peak RAM tiny while capping runaway downloads.
 const MAX_DOWNLOAD_BYTES: usize = 12 * 1024 * 1024;
 const HTTP_TIMEOUT_MS: i32 = 15_000;
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn MoveFileExW(
-        lp_existing_file_name: *const u16,
-        lp_new_file_name: *const u16,
-        dw_flags: u32,
-    ) -> i32;
-}
 
 /// Model token prices in USD per 1M tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -134,31 +126,6 @@ fn load_cache_from_path(path: &Path) -> PricingCache {
 
 fn store() -> &'static RwLock<PricingCache> {
     STORE.get_or_init(|| RwLock::new(load_cache_from_path(&cache_path())))
-}
-
-fn atomic_write_file(path: &Path, content: &str) -> bool {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let fname = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("pricing_cache_v1.json");
-    let tmp = path.with_file_name(format!("{}.{}.tmp", fname, std::process::id()));
-    if fs::write(&tmp, content).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return false;
-    }
-    let tmp_w = to_wide(&tmp.to_string_lossy());
-    let dst_w = to_wide(&path.to_string_lossy());
-    // MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_WRITE_THROUGH (0x8)
-    let ok = unsafe { MoveFileExW(tmp_w.as_ptr(), dst_w.as_ptr(), 0x0000_0001 | 0x0000_0008) };
-    if ok == 0 {
-        let _ = fs::remove_file(&tmp);
-        false
-    } else {
-        true
-    }
 }
 
 /// Key for a token bucket, including any date or version suffix.
@@ -663,17 +630,18 @@ fn lookup_in_map(cache: &PriceMap, model: &str) -> (ModelPrice, bool) {
             }
             (last_resort_gemini(norm), false)
         }
-        ProviderKind::Unknown => {
-            // Last resort for an unrecognizable model ID: use the most expensive built-in tier.
-            let priciest = BUILTIN_CLAUDE
-                .iter()
-                .map(|(_, p)| *p)
-                .filter(|p| p.input <= 10.0)
-                .max_by(|a, b| a.cost_rank().total_cmp(&b.cost_rank()))
-                .unwrap_or(ModelPrice::claude(8.0, 40.0, 0.20));
-            (priciest, false)
-        }
+        ProviderKind::Unknown => (unknown_model_price(), false),
     }
+}
+
+pub fn unknown_model_price() -> ModelPrice {
+    // Last resort for an unrecognizable model ID: use the most expensive built-in tier.
+    BUILTIN_CLAUDE
+        .iter()
+        .map(|(_, p)| *p)
+        .filter(|p| p.input <= 10.0)
+        .max_by(|a, b| a.cost_rank().total_cmp(&b.cost_rank()))
+        .unwrap_or(ModelPrice::claude(8.0, 40.0, 0.20))
 }
 
 /// Looks up the price per 1M tokens for `model`, returning `(price, is_exact)`.
@@ -1029,15 +997,6 @@ fn open_litellm_stream() -> Result<WinHttpStream, String> {
             WinHttpCloseHandle(h_session);
             return Err("WinHttpOpenRequest failed".to_string());
         }
-        // Never follow redirects: prices are only accepted from the fixed GitHub raw host.
-        let never_redirect: u32 = 0; // WINHTTP_OPTION_REDIRECT_POLICY_NEVER
-        WinHttpSetOption(
-            h_request,
-            88, // WINHTTP_OPTION_REDIRECT_POLICY
-            (&never_redirect as *const u32).cast(),
-            std::mem::size_of_val(&never_redirect) as u32,
-        );
-
         let mut stream = WinHttpStream {
             h_session,
             h_connect,
@@ -1045,6 +1004,7 @@ fn open_litellm_stream() -> Result<WinHttpStream, String> {
             expected_len: None,
             deadline,
         };
+        crate::winhttp::disable_redirects(h_request)?;
 
         let accept = to_wide("Accept: application/json\r\n");
         let _ = WinHttpAddRequestHeaders(
@@ -1117,6 +1077,7 @@ fn is_fresh(cache: &PricingCache, now: i64) -> bool {
 fn save_replacement(
     current_count: usize,
     path: &Path,
+    root: &Path,
     now: i64,
     fetched: Result<PriceMap, String>,
 ) -> Option<PricingCache> {
@@ -1136,7 +1097,8 @@ fn save_replacement(
         models,
     };
     let json = serde_json::to_string(&next).ok()?;
-    atomic_write_file(path, &json).then_some(next)
+    atomic_write_app_file_in(path, json.as_bytes(), root).ok()?;
+    Some(next)
 }
 
 fn start_attempt(last_attempt: &mut Option<Instant>, now: Instant) -> bool {
@@ -1165,6 +1127,7 @@ fn refresh_prices() {
     if let Some(next) = save_replacement(
         current_count,
         &cache_path(),
+        &local_app_data(),
         Utc::now().timestamp(),
         fetched,
     ) {
@@ -1376,8 +1339,8 @@ mod tests {
 
     #[test]
     fn corrupt_or_oversized_download_keeps_old_cache() {
-        let path =
-            std::env::temp_dir().join(format!("ai-tray-pricing-test-{}.json", std::process::id()));
+        let root = std::env::temp_dir();
+        let path = root.join(format!("ai-tray-pricing-test-{}.json", std::process::id()));
         let initial = PricingCache {
             fetched_at: 1000,
             models: complete_fixture(120),
@@ -1390,7 +1353,7 @@ mod tests {
 
         // Corrupt JSON fails and preserves previous cache on disk and in memory.
         let corrupt = parse_litellm_reader("{not valid json".as_bytes(), 1024, None);
-        assert!(save_replacement(cache.models.len(), &path, stale_now, corrupt).is_none());
+        assert!(save_replacement(cache.models.len(), &path, &root, stale_now, corrupt).is_none());
         assert_eq!(cache.fetched_at, 1000);
         assert_eq!(fs::read_to_string(&path).unwrap(), initial_json);
 
@@ -1398,7 +1361,7 @@ mod tests {
         let valid_json =
             r#"{"claude-opus-5-5":{"input_cost_per_token":9e-6,"output_cost_per_token":4e-5}}"#;
         let oversized = parse_litellm_reader(valid_json.as_bytes(), 16, None);
-        assert!(save_replacement(cache.models.len(), &path, stale_now, oversized).is_none());
+        assert!(save_replacement(cache.models.len(), &path, &root, stale_now, oversized).is_none());
         assert_eq!(cache.fetched_at, 1000);
         assert_eq!(fs::read_to_string(&path).unwrap(), initial_json);
 
@@ -1419,7 +1382,8 @@ mod tests {
 
     #[test]
     fn partial_download_keeps_old_cache() {
-        let path = std::env::temp_dir().join(format!(
+        let root = std::env::temp_dir();
+        let path = root.join(format!(
             "ai-tray-pricing-partial-{}.json",
             std::process::id()
         ));
@@ -1430,9 +1394,9 @@ mod tests {
         let before = serde_json::to_string(&old).unwrap();
         fs::write(&path, &before).unwrap();
 
-        assert!(save_replacement(0, &path, 2000, Ok(complete_fixture(49))).is_none());
+        assert!(save_replacement(0, &path, &root, 2000, Ok(complete_fixture(49))).is_none());
         assert!(
-            save_replacement(old.models.len(), &path, 2000, Ok(complete_fixture(59))).is_none()
+            save_replacement(old.models.len(), &path, &root, 2000, Ok(complete_fixture(59))).is_none()
         );
         for prefix in ["claude-", "gpt-", "gemini-"] {
             let mut missing_family = complete_fixture(62);
@@ -1446,11 +1410,11 @@ mod tests {
                     },
                 ));
             }
-            assert!(save_replacement(old.models.len(), &path, 2000, Ok(missing_family)).is_none());
+            assert!(save_replacement(old.models.len(), &path, &root, 2000, Ok(missing_family)).is_none());
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
         let saved =
-            save_replacement(old.models.len(), &path, 2000, Ok(complete_fixture(60))).unwrap();
+            save_replacement(old.models.len(), &path, &root, 2000, Ok(complete_fixture(60))).unwrap();
         assert_eq!(saved.models.len(), 60);
         assert_eq!(load_cache_from_path(&path).fetched_at, 2000);
         fs::remove_file(path).unwrap();

@@ -2,10 +2,25 @@ use std::ptr;
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE,
     WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
 };
+
+/// The caller must supply a live WinHTTP request handle.
+pub(crate) unsafe fn disable_redirects(request: *mut std::ffi::c_void) -> Result<(), String> {
+    let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if WinHttpSetOption(
+        request,
+        WINHTTP_OPTION_REDIRECT_POLICY,
+        (&policy as *const u32).cast(),
+        std::mem::size_of_val(&policy) as u32,
+    ) == 0 {
+        return Err(format!("WinHTTP redirect policy failed ({})", std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
 
 pub struct HttpResponse {
     pub status: u16,
@@ -92,6 +107,12 @@ pub fn https_request(
             WinHttpCloseHandle(h_session);
             return Err("WinHttpOpenRequest failed".to_string());
         }
+        if let Err(error) = disable_redirects(h_request) {
+            WinHttpCloseHandle(h_request);
+            WinHttpCloseHandle(h_connect);
+            WinHttpCloseHandle(h_session);
+            return Err(error);
+        }
 
         for (k, v) in headers {
             // A CR/LF inside a value (e.g. a multi-line pasted key) would split the header.
@@ -143,7 +164,7 @@ pub fn https_request(
 
         let mut status_code: u32 = 0;
         let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
-        WinHttpQueryHeaders(
+        let status_ok = WinHttpQueryHeaders(
             h_request,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             ptr::null(),
@@ -151,10 +172,20 @@ pub fn https_request(
             &mut status_len,
             ptr::null_mut(),
         );
+        if status_ok == 0 || (300..400).contains(&status_code) {
+            WinHttpCloseHandle(h_request);
+            WinHttpCloseHandle(h_connect);
+            WinHttpCloseHandle(h_session);
+            return Err(if status_ok == 0 {
+                "Missing HTTP status".to_string()
+            } else {
+                format!("Unexpected HTTP redirect ({status_code})")
+            });
+        }
 
         let mut length_text = [0u16; 32];
         let mut length_bytes = std::mem::size_of_val(&length_text) as u32;
-        let expected = if method == "HEAD" || status_code == 204 || status_code == 304 {
+        let expected = if method == "HEAD" || status_code == 204 {
             Some(0)
         } else if WinHttpQueryHeaders(
             h_request, WINHTTP_QUERY_CONTENT_LENGTH, ptr::null(),
@@ -187,6 +218,30 @@ pub fn https_request(
 mod tests {
     use super::*;
     use std::io::{self, Read};
+    use windows_sys::Win32::Networking::WinHttp::WinHttpQueryOption;
+
+    #[test]
+    fn request_redirect_policy_is_never() {
+        unsafe {
+            let session = WinHttpOpen(ptr::null(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, ptr::null(), ptr::null(), 0);
+            assert!(!session.is_null());
+            let host = to_wide("localhost");
+            let connection = WinHttpConnect(session, host.as_ptr(), 443, 0);
+            let request = WinHttpOpenRequest(connection, ptr::null(), ptr::null(), ptr::null(), ptr::null(), ptr::null_mut(), WINHTTP_FLAG_SECURE);
+            assert!(!request.is_null());
+            let set = disable_redirects(request);
+            let mut policy = u32::MAX;
+            let mut size = std::mem::size_of_val(&policy) as u32;
+            let queried = WinHttpQueryOption(request, WINHTTP_OPTION_REDIRECT_POLICY, (&mut policy as *mut u32).cast(), &mut size);
+            WinHttpCloseHandle(request);
+            WinHttpCloseHandle(connection);
+            WinHttpCloseHandle(session);
+            assert!(set.is_ok());
+            assert_ne!(queried, 0);
+            assert_eq!(policy, WINHTTP_OPTION_REDIRECT_POLICY_NEVER);
+            assert!(disable_redirects(ptr::null_mut()).is_err());
+        }
+    }
 
     #[test]
     fn response_size_boundary_and_truncation() {

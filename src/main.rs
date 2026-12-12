@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod flyout;
+mod fsutil;
 mod gfx;
 mod history;
 mod i18n;

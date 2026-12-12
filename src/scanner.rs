@@ -1,13 +1,35 @@
+use crate::fsutil::atomic_write_app_file;
 use crate::models::{settings_dir, user_home, DailyStat, LocalUsageStats, ModelBreakdown};
 use crate::pricing;
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use serde::de::{value::MapAccessDeserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::fs::{self, File};
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::io::{self, BufReader, Read, Write};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_ID_CHARS: usize = 128;
+const MAX_MODELS_PER_DAY: usize = 64;
+const MAX_DAYS_PER_FILE: usize = 32;
+const MAX_SUMMARY_MODELS: usize = 4_096;
+const MAX_SEEN_CLAUDE_IDS: usize = 200_000;
+const MAX_CACHE_FILES: usize = 5_000;
+const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const CACHE_FORMAT: u8 = 2;
+const MAX_WALK_DEPTH: usize = 8;
+const MAX_WALK_FILES: usize = 20_000;
+const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_GEMINI_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct ModelTokens {
@@ -45,6 +67,10 @@ impl ModelTokens {
 struct CachedFileEntry {
     length: u64,
     modified_secs: i64,
+    #[serde(skip)]
+    generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_future_day: Option<String>,
     /// date YYYY-MM-DD -> event count
     #[serde(default)]
     day_events: HashMap<String, u32>,
@@ -53,12 +79,94 @@ struct CachedFileEntry {
     day_models: HashMap<String, HashMap<String, ModelTokens>>,
 }
 
+impl CachedFileEntry {
+    fn add_usage(&mut self, day: String, model: String, tokens: &ModelTokens, today: &str) {
+        if day.as_str() > today {
+            // Revisit this file when the earliest skipped date becomes eligible.
+            if self.next_future_day.as_ref().is_none_or(|next| day < *next) {
+                self.next_future_day = Some(day);
+            }
+            return;
+        }
+        if !self.day_models.contains_key(&day) && self.day_models.len() == MAX_DAYS_PER_FILE {
+            let oldest = self.day_models.keys().min().unwrap();
+            if day.as_str() < oldest.as_str() {
+                return;
+            }
+            self.day_events.remove(oldest);
+            let oldest = oldest.clone();
+            self.day_models.remove(&oldest);
+        }
+
+        let events = self.day_events.entry(day.clone()).or_default();
+        *events = events.saturating_add(1);
+        let models = self.day_models.entry(day).or_default();
+        let distinct = models.len() - usize::from(models.contains_key("other"));
+        let bucket = if distinct < MAX_MODELS_PER_DAY || models.contains_key(&model) {
+            model
+        } else {
+            "other".to_string()
+        };
+        models.entry(bucket).or_default().add_assign(tokens);
+    }
+
+    fn cache_weight(&self, path: &str) -> usize {
+        // Charge for keys, counters and hash-table storage as well as the file entry itself.
+        128 + path.len()
+            + self.day_events.keys().map(|day| 48 + day.len()).sum::<usize>()
+            + self.day_models.iter().map(|(day, models)| {
+                96 + day.len() + models.keys().map(|model| 96 + model.len()).sum::<usize>()
+            }).sum::<usize>()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct ScanCache {
+    #[serde(default)]
+    bounded_format: u8,
     files: HashMap<String, CachedFileEntry>,
+    #[serde(skip)]
+    weight: usize,
+    #[serde(skip)]
+    evicted_floor: u64,
+}
+
+impl ScanCache {
+    fn merge(&mut self, key: String, entry: CachedFileEntry) -> bool {
+        let floor = self.files.get(&key).map_or(self.evicted_floor, |stored| stored.generation);
+        if entry.generation <= floor {
+            return false;
+        }
+        self.insert(key, entry);
+        true
+    }
+
+    fn insert(&mut self, key: String, entry: CachedFileEntry) {
+        if let Some(previous) = self.files.remove(&key) {
+            self.weight -= previous.cache_weight(&key);
+        }
+        let weight = entry.cache_weight(&key);
+        if weight > MAX_CACHE_BYTES {
+            return;
+        }
+        while self.files.len() >= MAX_CACHE_FILES || self.weight + weight > MAX_CACHE_BYTES {
+            let (oldest_key, oldest) = self.files.iter()
+                .min_by_key(|(_, entry)| entry.modified_secs).unwrap();
+            if entry.modified_secs < oldest.modified_secs {
+                return;
+            }
+            self.weight -= oldest.cache_weight(oldest_key);
+            self.evicted_floor = self.evicted_floor.max(oldest.generation);
+            let oldest_key = oldest_key.clone();
+            self.files.remove(&oldest_key);
+        }
+        self.weight += weight;
+        self.files.insert(key, entry);
+    }
 }
 
 static CACHE: OnceLock<Mutex<ScanCache>> = OnceLock::new();
+static NEXT_SCAN_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn cache_path() -> PathBuf {
     settings_dir().join("scan_cache_v5.json")
@@ -66,26 +174,63 @@ fn cache_path() -> PathBuf {
 
 fn get_cache() -> &'static Mutex<ScanCache> {
     CACHE.get_or_init(|| {
-        let loaded = fs::read_to_string(cache_path())
+        let loaded = read_cache()
             .ok()
-            .and_then(|s| serde_json::from_str::<ScanCache>(&s).ok())
-            .unwrap_or_default();
+            .filter(|cache| cache.bounded_format == CACHE_FORMAT)
+            .unwrap_or_else(|| ScanCache {
+                bounded_format: CACHE_FORMAT,
+                ..ScanCache::default()
+            });
         Mutex::new(loaded)
     })
 }
 
-fn save_cache(cache: &ScanCache) {
-    let dir = settings_dir();
-    let _ = fs::create_dir_all(&dir);
-    if let Ok(json) = serde_json::to_string(cache) {
-        // Write to a temp file then rename, so a crash/power loss mid-write can't leave a
-        // truncated cache (which would force a full rescan on next start).
-        let path = cache_path();
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
+fn read_cache() -> io::Result<ScanCache> {
+    let mut bytes = Vec::new();
+    File::open(cache_path())?
+        .take((MAX_CACHE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CACHE_BYTES {
+        return Err(io::Error::other("scan cache exceeds size limit"));
+    }
+    let mut cache: ScanCache = serde_json::from_slice(&bytes)?;
+    if cache.bounded_format == CACHE_FORMAT {
+        let mut entries: Vec<_> = std::mem::take(&mut cache.files).into_iter().collect();
+        entries.sort_unstable_by_key(|(_, entry)| std::cmp::Reverse(entry.modified_secs));
+        for (key, entry) in entries.into_iter().take(MAX_CACHE_FILES) {
+            cache.insert(key, entry);
         }
     }
+    Ok(cache)
+}
+
+#[derive(Default)]
+struct CacheJson(Vec<u8>);
+
+impl Write for CacheJson {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_CACHE_BYTES - self.0.len() {
+            return Err(io::Error::other("scan cache exceeds size limit"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn save_cache(cache: &Mutex<ScanCache>) -> io::Result<()> {
+    static SAVE: Mutex<()> = Mutex::new(());
+    let _save = SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let json = {
+        let mut json = CacheJson::default();
+        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::to_writer(&mut json, &*cache)?;
+        json
+    };
+    atomic_write_app_file(&cache_path(), &json.0)
 }
 
 fn file_meta_key(path: &Path) -> Option<(u64, i64)> {
@@ -100,31 +245,73 @@ fn file_meta_key(path: &Path) -> Option<(u64, i64)> {
     Some((len, mtime))
 }
 
-fn collect_recent_files(root: &Path, ext: &str, cutoff_secs: i64, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Ok(ft) = entry.file_type() {
-            if ft.is_dir() {
-                collect_recent_files(&path, ext, cutoff_secs, out);
-            } else if ft.is_file() {
-                if path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case(ext))
-                    .unwrap_or(false)
-                {
-                    if let Some((_, mtime)) = file_meta_key(&path) {
-                        if mtime >= cutoff_secs {
-                            out.push(path);
-                        }
+fn plain_directory(meta: &fs::Metadata) -> bool {
+    meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
+fn safe_scan_root(home: &Path, root: &Path) -> bool {
+    let Ok(relative) = root.strip_prefix(home) else { return false };
+    let mut path = home.to_path_buf();
+    relative.components().all(|part| {
+        if !matches!(part, Component::Normal(_)) {
+            return false;
+        }
+        path.push(part);
+        fs::symlink_metadata(&path).is_ok_and(|meta| plain_directory(&meta))
+    })
+}
+
+fn newest_scan_files(
+    home: &Path,
+    roots: &[PathBuf],
+    max_files: usize,
+    max_bytes: u64,
+    accepts: impl Fn(&Path) -> bool,
+) -> impl Iterator<Item = (SystemTime, PathBuf)> {
+    // Keep only the newest matching files across all roots, with the oldest at the heap top.
+    let mut candidates = BinaryHeap::new();
+    for root in roots {
+        if !safe_scan_root(home, root) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(root) else { continue };
+        let mut stack = vec![entries];
+        while let Some(entries) = stack.last_mut() {
+            let Some(entry) = entries.next() else {
+                stack.pop();
+                continue;
+            };
+            let Ok(entry) = entry else { continue };
+            let Ok(meta) = entry.metadata() else { continue };
+            if stack.len() <= MAX_WALK_DEPTH && plain_directory(&meta) {
+                if let Ok(children) = fs::read_dir(entry.path()) {
+                    stack.push(children);
+                }
+            } else if meta.is_file()
+                && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                && meta.len() <= max_bytes
+            {
+                let path = entry.path();
+                if !accepts(&path) {
+                    continue;
+                }
+                let Ok(mtime) = meta.modified() else { continue };
+                // Future-dated files would otherwise win the newest-first budget forever.
+                if mtime > SystemTime::now() + std::time::Duration::from_secs(86_400) {
+                    continue;
+                }
+                let candidate = Reverse((mtime, path));
+                if candidates.len() < max_files {
+                    candidates.push(candidate);
+                } else if let Some(mut oldest) = candidates.peek_mut() {
+                    if candidate < *oldest {
+                        *oldest = candidate;
                     }
                 }
             }
         }
     }
+    candidates.into_sorted_vec().into_iter().map(|Reverse(candidate)| candidate)
 }
 
 /// Fast zero-copy JSON string extractor: finds `"key":"value"` or `"key": "value"`.
@@ -154,6 +341,55 @@ fn extract_json_str<'a>(haystack: &'a str, key: &str) -> Option<&'a str> {
         start = after_key;
     }
     None
+}
+
+fn decode_json_str(raw: &str) -> Cow<'_, str> {
+    if raw.contains('\\') {
+        if let Ok(decoded) = serde_json::from_str::<String>(&format!("\"{raw}\"")) {
+            return Cow::Owned(decoded);
+        }
+    }
+    Cow::Borrowed(raw)
+}
+
+fn bounded_model_key(model: &str) -> String {
+    if model.chars().take(MAX_ID_CHARS + 1).count() > MAX_ID_CHARS {
+        return "unknown".to_string();
+    }
+    let clean: String = model.chars().filter(|c| !c.is_control()).collect();
+    let key = pricing::model_bucket_key(&clean);
+    if key.is_empty() || key.chars().take(MAX_ID_CHARS + 1).count() > MAX_ID_CHARS {
+        "unknown".to_string()
+    } else {
+        key
+    }
+}
+
+#[derive(Default)]
+struct RecentClaudeIds {
+    ids: HashSet<Arc<str>>,
+    order: VecDeque<Arc<str>>,
+}
+
+impl RecentClaudeIds {
+    fn is_duplicate(&mut self, raw_id: &str) -> bool {
+        let id = decode_json_str(raw_id);
+        if id.chars().take(MAX_ID_CHARS + 1).count() > MAX_ID_CHARS {
+            return false;
+        }
+        if self.ids.contains(id.as_ref()) {
+            return true;
+        }
+        if self.ids.len() == MAX_SEEN_CLAUDE_IDS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(&oldest);
+            }
+        }
+        let id: Arc<str> = Arc::from(id.as_ref());
+        self.ids.insert(Arc::clone(&id));
+        self.order.push_back(id);
+        false
+    }
 }
 
 /// Fast zero-copy JSON unsigned int extractor: finds `"key":12345`.
@@ -217,10 +453,14 @@ fn short_model_name(raw: &str) -> String {
 }
 
 /// Streams a single JSONL file with bounded memory (never buffers huge base64 lines).
-fn stream_lines_bounded<F: FnMut(&str, &str)>(path: &Path, mut on_line: F) {
-    let Ok(mut file) = File::open(path) else {
-        return;
+fn stream_lines_bounded<F: FnMut(&str, &str)>(path: &Path, mut on_line: F) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
     };
+    if !file.metadata().is_ok_and(|meta| meta.len() <= MAX_FILE_BYTES) {
+        return false;
+    }
+    let mut file = file.take(MAX_FILE_BYTES + 1);
     const CHUNK: usize = 64 * 1024;
     const MAX_HEAD: usize = 2048;
     const MAX_TAIL: usize = 4096;
@@ -232,10 +472,14 @@ fn stream_lines_bounded<F: FnMut(&str, &str)>(path: &Path, mut on_line: F) {
 
     loop {
         let Ok(n) = file.read(&mut buf) else {
-            break;
+            // Complete lines already reached the caller. Drop the unfinished line.
+            return false;
         };
         if n == 0 {
             break;
+        }
+        if file.limit() == 0 {
+            return false;
         }
         let mut start = 0;
         for i in 0..n {
@@ -301,6 +545,7 @@ fn stream_lines_bounded<F: FnMut(&str, &str)>(path: &Path, mut on_line: F) {
         };
         on_line(&h_str, &t_str);
     }
+    true
 }
 
 fn append_tail(tail: &mut Vec<u8>, seg: &[u8], max_tail: usize) {
@@ -316,11 +561,12 @@ fn append_tail(tail: &mut Vec<u8>, seg: &[u8], max_tail: usize) {
     }
 }
 
-fn parse_claude_file(path: &Path) -> CachedFileEntry {
+fn parse_claude_file(path: &Path) -> (CachedFileEntry, bool) {
     let mut entry = CachedFileEntry::default();
-    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_ids = RecentClaudeIds::default();
+    let today = Local::now().format("%Y-%m-%d").to_string();
 
-    stream_lines_bounded(path, |head, tail| {
+    let complete = stream_lines_bounded(path, |head, tail| {
         // Only count real assistant message events — ignore user/attachment/api-request-blob lines.
         // The top-level `"type":"assistant"` comes AFTER the nested `message` object (which has its
         // own `"type":"message"` / content `"type":"text"`), so a first-match key lookup is wrong.
@@ -354,10 +600,8 @@ fn parse_claude_file(path: &Path) -> CachedFileEntry {
             .or_else(|| extract_json_str(tail, "requestId"))
             .or_else(|| extract_json_str(head, "id").filter(|id| id.starts_with("msg_")))
             .or_else(|| extract_json_str(tail, "id").filter(|id| id.starts_with("msg_")));
-        if let Some(id) = req_id {
-            if !seen_ids.insert(id.to_string()) {
-                return;
-            }
+        if req_id.is_some_and(|id| seen_ids.is_duplicate(id)) {
+            return;
         }
 
         let ts_str =
@@ -382,34 +626,26 @@ fn parse_claude_file(path: &Path) -> CachedFileEntry {
             total,
         };
 
-        let ev = entry.day_events.entry(day_key.clone()).or_insert(0);
-        *ev = ev.saturating_add(1);
-
-        let model_key = pricing::model_bucket_key(model_raw);
-        entry
-            .day_models
-            .entry(day_key)
-            .or_default()
-            .entry(model_key)
-            .or_default()
-            .add_assign(&tok);
+        let model_key = bounded_model_key(&decode_json_str(model_raw));
+        entry.add_usage(day_key, model_key, &tok, &today);
     });
 
-    entry
+    (entry, complete)
 }
 
-fn parse_codex_file(path: &Path) -> CachedFileEntry {
+fn parse_codex_file(path: &Path) -> (CachedFileEntry, bool) {
     let mut entry = CachedFileEntry::default();
     let mut last_in: u64 = 0;
     let mut last_cached: u64 = 0;
     let mut last_out: u64 = 0;
     let mut current_model = "codex".to_string();
+    let today = Local::now().format("%Y-%m-%d").to_string();
 
-    stream_lines_bounded(path, |head, tail| {
+    let complete = stream_lines_bounded(path, |head, tail| {
         if let Some(m) = extract_json_str(head, "model").or_else(|| extract_json_str(tail, "model"))
         {
             if !m.is_empty() {
-                current_model = pricing::model_bucket_key(m);
+                current_model = bounded_model_key(&decode_json_str(m));
             }
         }
 
@@ -446,7 +682,7 @@ fn parse_codex_file(path: &Path) -> CachedFileEntry {
         let day_key = ts_str
             .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
             .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d").to_string())
-            .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
+            .unwrap_or_else(|| today.clone());
 
         let tok = ModelTokens {
             input: d_in.saturating_sub(d_cached),
@@ -457,77 +693,131 @@ fn parse_codex_file(path: &Path) -> CachedFileEntry {
             total: delta,
         };
 
-        let ev = entry.day_events.entry(day_key.clone()).or_insert(0);
-        *ev = ev.saturating_add(1);
-
-        entry
-            .day_models
-            .entry(day_key)
-            .or_default()
-            .entry(current_model.clone())
-            .or_default()
-            .add_assign(&tok);
+        entry.add_usage(day_key, current_model.clone(), &tok, &today);
     });
 
-    entry
+    (entry, complete)
 }
 
-fn parse_gemini_session_file(path: &Path) -> CachedFileEntry {
-    let mut entry = CachedFileEntry::default();
-    let Ok(raw) = fs::read_to_string(path) else {
-        return entry;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return entry;
-    };
-    let Some(msgs) = val.get("messages").and_then(|m| m.as_array()) else {
-        return entry;
-    };
-    for msg in msgs {
-        let Some(toks) = msg.get("tokens") else {
-            continue;
-        };
-        let input = toks.get("input").and_then(|x| x.as_u64()).unwrap_or(0);
-        let output = toks.get("output").and_then(|x| x.as_u64()).unwrap_or(0);
-        let cached = toks.get("cached").and_then(|x| x.as_u64()).unwrap_or(0);
-        let thoughts = toks.get("thoughts").and_then(|x| x.as_u64()).unwrap_or(0);
-        let total = input.saturating_add(output).saturating_add(thoughts);
-        if total == 0 {
-            continue;
-        }
-        let day_key = msg
-            .get("timestamp")
-            .and_then(|x| x.as_str())
-            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-            .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d").to_string())
-            .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
-        let model_raw = msg
-            .get("model")
-            .and_then(|x| x.as_str())
-            .unwrap_or("gemini-2.5-pro");
+#[derive(Deserialize)]
+struct GeminiSession {
+    #[serde(default, deserialize_with = "deserialize_gemini_messages")]
+    messages: CachedFileEntry,
+}
 
-        let tok = ModelTokens {
-            input: input.saturating_sub(cached),
-            output: output.saturating_add(thoughts),
-            cache_read: cached,
-            cache_write_5m: 0,
-            cache_write_1h: 0,
-            total,
-        };
+#[derive(Deserialize)]
+struct GeminiMessage {
+    #[serde(default)]
+    timestamp: Value,
+    #[serde(default)]
+    model: Value,
+    tokens: Option<GeminiObject<GeminiTokens>>,
+}
 
-        let ev = entry.day_events.entry(day_key.clone()).or_insert(0);
-        *ev = ev.saturating_add(1);
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct GeminiTokens {
+    #[serde(deserialize_with = "deserialize_gemini_token_count")]
+    input: u64,
+    #[serde(deserialize_with = "deserialize_gemini_token_count")]
+    output: u64,
+    #[serde(deserialize_with = "deserialize_gemini_token_count")]
+    cached: u64,
+    #[serde(deserialize_with = "deserialize_gemini_token_count")]
+    thoughts: u64,
+}
 
-        let model_key = pricing::model_bucket_key(model_raw);
-        entry
-            .day_models
-            .entry(day_key)
-            .or_default()
-            .entry(model_key)
-            .or_default()
-            .add_assign(&tok);
+fn deserialize_gemini_token_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let count = match Value::deserialize(deserializer)? {
+        Value::Number(n) => n.as_u64().or_else(|| n.as_f64().map(|n| n as u64)),
+        Value::String(s) => s.trim().parse().ok().or_else(|| {
+            s.trim().parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n as u64)
+        }),
+        _ => None,
+    };
+    Ok(count.unwrap_or(0))
+}
+
+// Consume other JSON shapes without buffering a whole message or its content.
+struct GeminiObject<T>(Option<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for GeminiObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(GeminiObject(None))
     }
-    entry
+}
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for GeminiObject<T> {
+    type Value = GeminiObject<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Gemini message or token object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        T::deserialize(MapAccessDeserializer::new(map)).map(|value| GeminiObject(Some(value)))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(self) }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(self) }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(self) }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(self) }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(self) }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(self) }
+}
+
+fn deserialize_gemini_messages<'de, D: Deserializer<'de>>(deserializer: D) -> Result<CachedFileEntry, D::Error> {
+    struct Messages;
+    impl<'de> Visitor<'de> for Messages {
+        type Value = CachedFileEntry;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list of Gemini messages")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut messages: A) -> Result<Self::Value, A::Error> {
+            let mut entry = CachedFileEntry::default();
+            let today = Local::now().format("%Y-%m-%d").to_string();
+            while let Some(GeminiObject(message)) = messages.next_element::<GeminiObject<GeminiMessage>>()? {
+                let Some(GeminiMessage { timestamp, model, tokens: Some(GeminiObject(Some(tokens))) }) = message else { continue };
+                let GeminiTokens { input, output, cached, thoughts } = tokens;
+                let total = input.saturating_add(output).saturating_add(thoughts);
+                if total == 0 {
+                    continue;
+                }
+                let day = timestamp.as_str()
+                    .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                    .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d").to_string())
+                    .unwrap_or_else(|| today.clone());
+                let model = bounded_model_key(model.as_str().unwrap_or("gemini-2.5-pro"));
+                entry.add_usage(day, model, &ModelTokens {
+                    input: input.saturating_sub(cached),
+                    output: output.saturating_add(thoughts),
+                    cache_read: cached,
+                    total,
+                    ..Default::default()
+                }, &today);
+            }
+            Ok(entry)
+        }
+    }
+    deserializer.deserialize_seq(Messages)
+}
+
+fn parse_gemini_session_file(path: &Path) -> Option<CachedFileEntry> {
+    let file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_GEMINI_FILE_BYTES {
+        return None;
+    }
+    let mut limited = file.take(MAX_GEMINI_FILE_BYTES + 1);
+    let session: GeminiSession = serde_json::from_reader(BufReader::new(&mut limited)).ok()?;
+    // Detect a file that grew past the limit between the metadata check and the read.
+    (limited.limit() > 0).then_some(session.messages)
 }
 
 #[derive(Clone, Copy)]
@@ -537,41 +827,62 @@ enum ScannerKind {
     Gemini,
 }
 
-fn aggregate_cached_files(files: &[PathBuf], kind: ScannerKind, days: i64) -> LocalUsageStats {
+fn aggregate_cached_files(home: &Path, roots: &[PathBuf], kind: ScannerKind, days: i64) -> LocalUsageStats {
     let mut stats = LocalUsageStats {
         is_token_based: true,
         ..Default::default()
     };
 
     let today = Local::now().date_naive();
+    let today_key = today.format("%Y-%m-%d").to_string();
     let start_day = today - Duration::days(days - 1);
+    let cutoff = (Utc::now() - Duration::days(days + 2)).timestamp();
+    let gemini = matches!(kind, ScannerKind::Gemini);
+    let (ext, max_bytes) = if gemini { ("json", MAX_GEMINI_FILE_BYTES) } else { ("jsonl", MAX_FILE_BYTES) };
     let mut day_map: HashMap<NaiveDate, (u64, f64, u32)> = HashMap::new();
     let mut model_map: HashMap<String, (u64, f64)> = HashMap::new();
     let mut any_estimate = false;
 
     let mut dirty = false;
+    let mut had_files = false;
+    let cache = get_cache();
     {
-        let mut cache = get_cache().lock().unwrap_or_else(|e| e.into_inner());
-        for path in files {
-            let Some((len, mtime)) = file_meta_key(path) else {
-                continue;
-            };
+        let accepts = |path: &Path| {
+            path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                && (!gemini || path.file_name().and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("session-")))
+        };
+        let mut visit = |path: &Path| {
+            let generation = NEXT_SCAN_GENERATION.fetch_add(1, Ordering::Relaxed);
+            let Some((len, mtime)) = file_meta_key(path) else { return };
+            if mtime < cutoff || len > max_bytes {
+                return;
+            }
+            had_files = true;
             let key = path.to_string_lossy().to_lowercase();
-            let entry = match cache.files.get(&key) {
-                Some(existing) if existing.length == len && existing.modified_secs == mtime => {
-                    existing.clone()
-                }
-                _ => {
-                    let mut parsed = match kind {
+            let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).files.get(&key)
+                .filter(|entry| entry.length == len && entry.modified_secs == mtime
+                    && entry.next_future_day.as_ref().is_none_or(|next| next > &today_key))
+                .cloned();
+            let (entry, cacheable) = match cached {
+                Some(entry) => (entry, false),
+                None => {
+                    let (mut parsed, complete) = match kind {
                         ScannerKind::Claude => parse_claude_file(path),
                         ScannerKind::Codex => parse_codex_file(path),
-                        ScannerKind::Gemini => parse_gemini_session_file(path),
+                        ScannerKind::Gemini => {
+                            let Some(entry) = parse_gemini_session_file(path) else { return };
+                            (entry, true)
+                        }
                     };
                     parsed.length = len;
                     parsed.modified_secs = mtime;
-                    cache.files.insert(key, parsed.clone());
-                    dirty = true;
-                    parsed
+                    parsed.generation = generation;
+                    let after = file_meta_key(path);
+                    if after.is_some_and(|(len, _)| len > max_bytes) {
+                        return;
+                    }
+                    (parsed, complete && after == Some((len, mtime)))
                 }
             };
 
@@ -583,7 +894,10 @@ fn aggregate_cached_files(files: &[PathBuf], kind: ScannerKind, days: i64) -> Lo
                         agg.2 = agg.2.saturating_add(ev);
 
                         for (model_id, toks) in dm {
-                            let (price, exact) = pricing::lookup(model_id);
+                            let (price, exact) = match model_id.as_str() {
+                                "other" | "unknown" => (pricing::unknown_model_price(), false),
+                                _ => pricing::lookup(model_id),
+                            };
                             if toks.total > 0 && !exact {
                                 any_estimate = true;
                             }
@@ -591,7 +905,10 @@ fn aggregate_cached_files(files: &[PathBuf], kind: ScannerKind, days: i64) -> Lo
                             agg.0 = agg.0.saturating_add(toks.total);
                             agg.1 += cost;
 
-                            let m_name = short_model_name(model_id);
+                            let mut m_name = short_model_name(model_id);
+                            if model_map.len() >= MAX_SUMMARY_MODELS && !model_map.contains_key(&m_name) {
+                                m_name = "other".to_string();
+                            }
                             let magg = model_map.entry(m_name).or_insert((0, 0.0));
                             magg.0 = magg.0.saturating_add(toks.total);
                             magg.1 += cost;
@@ -599,12 +916,22 @@ fn aggregate_cached_files(files: &[PathBuf], kind: ScannerKind, days: i64) -> Lo
                     }
                 }
             }
-        }
-        if dirty {
-            save_cache(&cache);
+            if cacheable {
+                let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+                dirty |= cache.merge(key, entry);
+            }
+        };
+        for (_, path) in newest_scan_files(home, roots, MAX_WALK_FILES, max_bytes, accepts) {
+            visit(&path);
         }
     }
+    if dirty {
+        let _ = save_cache(cache);
+    }
 
+    if !had_files {
+        return LocalUsageStats::default();
+    }
     stats.cost_is_estimate = any_estimate;
 
     for i in 0..days {
@@ -643,83 +970,27 @@ fn aggregate_cached_files(files: &[PathBuf], kind: ScannerKind, days: i64) -> Lo
 
 pub fn scan_claude_usage(days: i64) -> LocalUsageStats {
     let home = user_home();
-    let cutoff = (Utc::now() - Duration::days(days + 2)).timestamp();
-    let mut files = Vec::new();
-    for root in [
-        home.join(".claude").join("projects"),
-        home.join(".config").join("claude").join("projects"),
-    ] {
-        if root.exists() {
-            collect_recent_files(&root, "jsonl", cutoff, &mut files);
-        }
-    }
-    if files.is_empty() {
-        return LocalUsageStats::default();
-    }
-    aggregate_cached_files(&files, ScannerKind::Claude, days)
+    aggregate_cached_files(
+        &home,
+        &[
+            home.join(".claude").join("projects"),
+            home.join(".config").join("claude").join("projects"),
+        ],
+        ScannerKind::Claude,
+        days,
+    )
 }
 
 pub fn scan_codex_usage(days: i64) -> LocalUsageStats {
     let home = user_home();
-    let cutoff = (Utc::now() - Duration::days(days + 2)).timestamp();
-    let mut files = Vec::new();
     let root = home.join(".codex").join("sessions");
-    if root.exists() {
-        collect_recent_files(&root, "jsonl", cutoff, &mut files);
-    }
-    if files.is_empty() {
-        return LocalUsageStats::default();
-    }
-    aggregate_cached_files(&files, ScannerKind::Codex, days)
+    aggregate_cached_files(&home, &[root], ScannerKind::Codex, days)
 }
 
 pub fn scan_gemini_usage(days: i64) -> LocalUsageStats {
     let home = user_home();
-    let cutoff = (Utc::now() - Duration::days(days + 2)).timestamp();
-    let mut files = Vec::new();
     let root = home.join(".gemini").join("tmp");
-    if root.exists() {
-        collect_recent_files(&root, "json", cutoff, &mut files);
-        files.retain(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("session-"))
-                .unwrap_or(false)
-        });
-    }
-    if files.is_empty() {
-        return LocalUsageStats::default();
-    }
-    aggregate_cached_files(&files, ScannerKind::Gemini, days)
-}
-
-fn walk_mtimes(
-    root: &Path,
-    start_day: NaiveDate,
-    today: NaiveDate,
-    counts: &mut HashMap<NaiveDate, u32>,
-) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Ok(ft) = entry.file_type() {
-            if ft.is_dir() {
-                walk_mtimes(&path, start_day, today, counts);
-            } else if ft.is_file() {
-                if let Ok(meta) = entry.metadata() {
-                    if let Ok(mtime) = meta.modified() {
-                        let dt: DateTime<Local> = mtime.into();
-                        let d = dt.date_naive();
-                        if d >= start_day && d <= today {
-                            *counts.entry(d).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    aggregate_cached_files(&home, &[root], ScannerKind::Gemini, days)
 }
 
 pub fn scan_antigravity_activity(days: i64) -> LocalUsageStats {
@@ -727,14 +998,21 @@ pub fn scan_antigravity_activity(days: i64) -> LocalUsageStats {
         is_token_based: false,
         ..Default::default()
     };
-    let root = user_home().join(".gemini").join("antigravity").join("brain");
-    if !root.exists() {
+    let home = user_home();
+    let root = home.join(".gemini").join("antigravity").join("brain");
+    if !safe_scan_root(&home, &root) {
         return stats;
     }
     let today = Local::now().date_naive();
     let start_day = today - Duration::days(days - 1);
     let mut counts: HashMap<NaiveDate, u32> = HashMap::new();
-    walk_mtimes(&root, start_day, today, &mut counts);
+    for (mtime, _) in newest_scan_files(&home, &[root], MAX_WALK_FILES, MAX_FILE_BYTES, |_| true) {
+        let date = DateTime::<Local>::from(mtime).date_naive();
+        if (start_day..=today).contains(&date) {
+            let count = counts.entry(date).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
 
     for i in 0..days {
         let d = start_day + Duration::days(i);
@@ -768,6 +1046,237 @@ mod tests {
     }
 
     #[test]
+    fn long_model_ids_and_escaped_controls_are_normalized_in_jsonl() {
+        let path = std::env::temp_dir().join(format!("ai-tray-model-ids-{}.jsonl", std::process::id()));
+        let lines: Vec<_> = [("x".repeat(129), 10), ("gp\nt\u{7f}-4o".to_string(), 30)]
+            .into_iter()
+            .map(|(model, input)| serde_json::json!({
+                "model": model,
+                "timestamp": "2026-02-01T12:00:00Z",
+                "payload": {"info": {"total_token_usage": {
+                    "input_tokens": input, "total_tokens": input
+                }}}
+            }).to_string())
+            .collect();
+        fs::write(&path, lines.join("\n")).unwrap();
+        let (entry, complete) = parse_codex_file(&path);
+        assert!(complete);
+        fs::remove_file(path).unwrap();
+        let models = entry.day_models.values().next().unwrap();
+        assert_eq!(models["unknown"].total, 10);
+        assert_eq!(models["gpt-4o"].total, 20);
+        assert_eq!(bounded_model_key(&"é".repeat(128)).chars().count(), 128);
+    }
+
+    #[test]
+    fn distinct_model_cap_keeps_existing_models_and_buckets_overflow_per_day() {
+        let mut entry = CachedFileEntry::default();
+        let day = "2026-02-01";
+        let tokens = ModelTokens { total: 1, ..Default::default() };
+        for i in 0..MAX_MODELS_PER_DAY + 3 {
+            entry.add_usage(day.into(), format!("model-{i}"), &tokens, "2026-02-02");
+        }
+        entry.add_usage(day.into(), "model-0".into(), &tokens, "2026-02-02");
+        entry.add_usage("2026-02-02".into(), "model-64".into(), &tokens, "2026-02-02");
+        assert_eq!(entry.day_models[day].len(), MAX_MODELS_PER_DAY + 1);
+        assert_eq!(entry.day_models[day]["other"].total, 3);
+        assert_eq!(entry.day_models[day]["model-0"].total, 2);
+        assert_eq!(entry.day_models["2026-02-02"]["model-64"].total, 1);
+    }
+
+    #[test]
+    fn claude_dedup_ignores_long_ids_and_evicts_only_oldest_at_limit() {
+        let mut seen = RecentClaudeIds::default();
+        let long_id = "x".repeat(MAX_ID_CHARS + 1);
+        assert!(!seen.is_duplicate(&long_id));
+        assert!(!seen.is_duplicate(&long_id));
+        assert!(seen.ids.is_empty());
+        assert!(!seen.is_duplicate("first"));
+        assert!(seen.is_duplicate("first"));
+        for i in 1..MAX_SEEN_CLAUDE_IDS {
+            assert!(!seen.is_duplicate(&i.to_string()));
+        }
+        assert!(!seen.is_duplicate("newest"));
+        assert!(seen.is_duplicate("newest"));
+        assert!(seen.is_duplicate("1"));
+        assert!(!seen.is_duplicate("first"));
+        assert!(seen.is_duplicate("first"));
+        assert!(!seen.is_duplicate("1"));
+        assert_eq!(seen.ids.len(), MAX_SEEN_CLAUDE_IDS);
+        assert_eq!(seen.order.len(), MAX_SEEN_CLAUDE_IDS);
+    }
+
+    #[test]
+    fn gemini_aggregates_typed_messages() {
+        let path = std::env::temp_dir().join(format!("ai-tray-gemini-{}.json", std::process::id()));
+        let raw = br#"{"messages":[null,{"content":"user input"},{"content":{"unused":[1,2]},
+            "tokens":{"input":20,"output":3,"cached":4,"thoughts":2,"total":999}},
+            {"model":"gemini-2.5-flash","timestamp":"invalid","tokens":{"output":10}}]}"#;
+        fs::write(&path, raw).unwrap();
+        let entry = parse_gemini_session_file(&path).unwrap();
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let models = &entry.day_models[&today];
+        let pro = &models["gemini-2.5-pro"];
+        assert_eq!((pro.input, pro.output, pro.cache_read, pro.total), (16, 5, 4, 25));
+        assert_eq!(models["gemini-2.5-flash"].total, 10);
+        assert_eq!(entry.day_events[&today], 2);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn gemini_accepts_32_mib_and_rejects_one_more_byte() {
+        let path = std::env::temp_dir().join(format!("ai-tray-gemini-limit-{}.json", std::process::id()));
+        let json = br#"{"messages":[]}"#;
+        let limit = 32 * 1024 * 1024;
+        let mut file = File::create(&path).unwrap();
+        file.write_all(json).unwrap();
+        io::copy(&mut io::repeat(b' ').take(limit - json.len() as u64), &mut file).unwrap();
+        drop(file);
+        assert!(parse_gemini_session_file(&path).is_some());
+        File::options().append(true).open(&path).unwrap().write_all(b" ").unwrap();
+        assert!(parse_gemini_session_file(&path).is_none());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn gemini_keeps_messages_with_mistyped_fields() {
+        let raw = br#"{"messages":[false,[],{"tokens":"invalid"},
+            {"model":false,"timestamp":[],"tokens":{"input":"20","output":3.5,"cached":"4.5","thoughts":{}}},
+            {"model":"gemini-2.5-flash","tokens":{"input":false,"output":10,"cached":null,"thoughts":"invalid"}}]}"#;
+        let session: GeminiSession = serde_json::from_slice(raw).unwrap();
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let models = &session.messages.day_models[&today];
+        let pro = &models["gemini-2.5-pro"];
+        assert_eq!((pro.input, pro.output, pro.cache_read, pro.total), (16, 3, 4, 23));
+        assert_eq!(models["gemini-2.5-flash"].total, 10);
+        assert_eq!(session.messages.day_events[&today], 2);
+    }
+
+    #[test]
+    fn directory_walk_skips_large_files_and_junctions() {
+        let base = std::env::temp_dir().join(format!("ai-tray-walk-{}", std::process::id()));
+        let root = base.join("root");
+        let target = base.join("target");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(root.join("normal.jsonl"), b"record\n").unwrap();
+        fs::write(target.join("outside.jsonl"), b"record\n").unwrap();
+        let large = root.join("large.jsonl");
+        File::create(&large).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
+        assert!(!stream_lines_bounded(&large, |_, _| panic!("oversize file was read")));
+
+        let link = root.join("junction");
+        crate::fsutil::test_support::create_junction(&link, &target);
+        let found: Vec<_> = newest_scan_files(&base, &[root.clone()], MAX_WALK_FILES, MAX_FILE_BYTES, |_| true)
+            .map(|(_, path)| path).collect();
+        assert_eq!(found, [root.join("normal.jsonl")]);
+        fs::create_dir(target.join("nested")).unwrap();
+        fs::write(target.join("nested").join("outside.jsonl"), b"record\n").unwrap();
+        assert!(newest_scan_files(&base, &[link.clone(), link.join("nested")], MAX_WALK_FILES, MAX_FILE_BYTES, |_| true)
+            .next().is_none());
+        fs::remove_dir(&link).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn cache_rejects_older_and_equal_generations() {
+        let mut cache = ScanCache::default();
+        let key = "session".to_string();
+        let entry = |generation, modified_secs| CachedFileEntry {
+            generation, modified_secs, ..Default::default()
+        };
+        assert!(cache.merge(key.clone(), entry(2, 10)));
+        assert!(!cache.merge(key.clone(), entry(1, 20)));
+        assert!(!cache.merge(key.clone(), entry(2, 20)));
+        assert_eq!(cache.files[&key].modified_secs, 10);
+        assert!(cache.merge(key.clone(), entry(3, 10)));
+        assert_eq!(cache.files[&key].generation, 3);
+    }
+
+    #[test]
+    fn cache_rejects_stale_generations_after_capacity_eviction() {
+        let mut cache = ScanCache::default();
+        let entry = |generation, modified_secs| CachedFileEntry {
+            generation, modified_secs, ..Default::default()
+        };
+        cache.insert("first".into(), entry(12, 0));
+        cache.insert("second".into(), entry(5, 1));
+        for i in 2..MAX_CACHE_FILES {
+            cache.insert(i.to_string(), entry(1, i as i64));
+        }
+        assert!(cache.merge("newer".into(), entry(30, MAX_CACHE_FILES as i64)));
+        assert!(cache.merge("newest".into(), entry(31, MAX_CACHE_FILES as i64 + 1)));
+        assert!(!cache.files.contains_key("first"));
+        assert!(!cache.files.contains_key("second"));
+        assert!(!cache.merge("first".into(), entry(11, i64::MAX)));
+        assert!(!cache.merge("first".into(), entry(12, i64::MAX)));
+        assert!(cache.merge("2".into(), entry(2, 2)));
+        assert!(cache.merge("first".into(), entry(13, i64::MAX)));
+    }
+
+    #[test]
+    fn scan_budget_keeps_newest_matching_files_across_roots() {
+        let home = std::env::temp_dir().join(format!("ai-tray-scan-budget-{}", std::process::id()));
+        let first = home.join("first");
+        let second = home.join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let recent = first.join("recent.jsonl");
+        let newest = second.join("newest.jsonl");
+        for (path, seconds) in [(&first.join("old.jsonl"), 1), (&recent, 2), (&newest, 3), (&second.join("ignored.txt"), 4)] {
+            let mtime = UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            File::create(path).unwrap().set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+        }
+        let (_, paths): (Vec<_>, Vec<_>) = newest_scan_files(&home, &[first, second], 2, MAX_FILE_BYTES, |path| {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+        }).unzip();
+        assert_eq!(paths, [newest, recent]);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn directory_walk_only_descends_eight_levels() {
+        let root = std::env::temp_dir().join(format!("ai-tray-depth-{}", std::process::id()));
+        let mut dir = root.clone();
+        for depth in 0..=MAX_WALK_DEPTH + 1 {
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(format!("{depth}.jsonl")), b"").unwrap();
+            dir.push("child");
+        }
+        let found: Vec<_> = newest_scan_files(root.parent().unwrap(), &[root.clone()], MAX_WALK_FILES, MAX_FILE_BYTES, |_| true)
+            .map(|(_, path)| path.file_name().unwrap().to_owned()).collect();
+        assert_eq!(found.len(), MAX_WALK_DEPTH + 1);
+        assert!(found.contains(&"8.jsonl".into()));
+        assert!(!found.contains(&"9.jsonl".into()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cache_evicts_by_mtime_and_refuses_oversize_json() {
+        let mut cache = ScanCache::default();
+        for i in 0..MAX_CACHE_FILES {
+            cache.insert(i.to_string(), CachedFileEntry {
+                modified_secs: i as i64,
+                ..Default::default()
+            });
+        }
+        cache.insert("older".into(), CachedFileEntry { modified_secs: -1, ..Default::default() });
+        assert!(!cache.files.contains_key("older"));
+        cache.insert("newer".into(), CachedFileEntry {
+            modified_secs: MAX_CACHE_FILES as i64,
+            ..Default::default()
+        });
+        assert_eq!(cache.files.len(), MAX_CACHE_FILES);
+        assert!(!cache.files.contains_key("0"));
+        assert!(cache.files.contains_key("newer"));
+
+        let mut json = CacheJson::default();
+        json.write_all(&vec![0; MAX_CACHE_BYTES]).unwrap();
+        assert!(json.write_all(b"x").is_err());
+        assert_eq!(json.0.len(), MAX_CACHE_BYTES);
+    }
+
+    #[test]
     fn codex_daily_totals_count_only_increases() {
         let path = std::env::temp_dir().join(format!("ai-tray-codex-{}.jsonl", std::process::id()));
         let mut lines = String::new();
@@ -786,7 +1295,7 @@ mod tests {
             lines.push('\n');
         }
         fs::write(&path, lines).unwrap();
-        let usage = parse_codex_file(&path);
+        let (usage, _) = parse_codex_file(&path);
         fs::remove_file(path).unwrap();
         assert_eq!(entry_day_tokens(&usage, "2026-02-01"), 120);
         assert_eq!(usage.day_events["2026-02-01"], 1);
@@ -811,7 +1320,7 @@ mod tests {
         let line = r#"{"parentUuid":"x","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}},"requestId":"req_1","type":"assistant","timestamp":"2026-02-01T12:00:00Z"}"#;
         let user = r#"{"message":{"role":"user","content":"\"type\":\"assistant\""},"type":"user","timestamp":"2026-02-01T12:00:00Z"}"#;
         fs::write(&path, format!("{line}\n{line}\n{user}\n")).unwrap();
-        let usage = parse_claude_file(&path);
+        let (usage, _) = parse_claude_file(&path);
         fs::remove_file(path).unwrap();
         let day: u64 = usage
             .day_models
@@ -834,7 +1343,7 @@ mod tests {
             }}}
         });
         fs::write(&path, format!("{line}\n")).unwrap();
-        let usage = parse_codex_file(&path);
+        let (usage, _) = parse_codex_file(&path);
         fs::remove_file(path).unwrap();
         let first = usage
             .day_models
@@ -856,7 +1365,7 @@ mod tests {
         // Event 2: legacy format without cache_creation breakdown -> 1M billed at 5m tier ($5)
         let legacy_line = r#"{"message":{"id":"msg_2","role":"assistant","model":"claude-opus-5-5","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":1000000,"cache_read_input_tokens":0}},"requestId":"req_2","type":"assistant","timestamp":"2026-02-01T13:00:00Z"}"#;
         fs::write(&path, format!("{split_line}\n{legacy_line}\n")).unwrap();
-        let usage = parse_claude_file(&path);
+        let (usage, _) = parse_claude_file(&path);
         fs::remove_file(path).unwrap();
 
         let toks = usage
@@ -913,7 +1422,7 @@ mod tests {
             }).to_string())
             .collect();
         fs::write(&path, lines.join("\n")).unwrap();
-        let usage = parse_codex_file(&path);
+        let (usage, _) = parse_codex_file(&path);
         fs::remove_file(path).unwrap();
         let models = usage.day_models.values().next().unwrap();
         assert_eq!(models.len(), 2);

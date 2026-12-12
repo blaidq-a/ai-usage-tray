@@ -70,6 +70,14 @@ cd ai-usage-tray
 
 Then double-click the generated `AIUsageTray.exe`.
 
+### Installer (optional)
+
+`AIUsageTray-Setup-<version>.exe` installs per-user (no admin rights) to `%LOCALAPPDATA%\Programs\AIUsageTray`, adds a Start menu entry and an optional "Start with Windows" entry, and registers an uninstaller. To build it yourself (requires [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
+
+```powershell
+.\build-installer.ps1 -Build   # output: dist\AIUsageTray-Setup-<version>.exe
+```
+
 > **Tip:** Drag the tray icon out of the Windows `^` overflow menu onto your taskbar to keep your live remaining percentage always visible.
 
 ---

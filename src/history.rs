@@ -1,9 +1,9 @@
-use crate::gfx::to_wide;
+use crate::fsutil::atomic_write_app_file;
 use crate::models::{settings_dir, ProviderUsage, UsageBucket};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -11,15 +11,6 @@ const MIN_INTERVAL_SECS: i64 = 15 * 60;
 const MIN_DELTA_PCT: f32 = 1.0;
 const RETENTION_SECS: i64 = 8 * 24 * 3600;
 const MAX_SAMPLES: usize = 20_000;
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn MoveFileExW(
-        lp_existing_file_name: *const u16,
-        lp_new_file_name: *const u16,
-        dw_flags: u32,
-    ) -> i32;
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Sample {
@@ -85,28 +76,6 @@ fn get_store() -> &'static Mutex<HistoryStore> {
             .unwrap_or_default();
         Mutex::new(loaded)
     })
-}
-
-fn atomic_write_file(path: &Path, content: &str) -> bool {
-    let fname = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("usage_history_v1.json");
-    let tmp = path.with_file_name(format!("{}.tmp", fname));
-    if fs::write(&tmp, content).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return false;
-    }
-    let tmp_w = to_wide(&tmp.to_string_lossy());
-    let dst_w = to_wide(&path.to_string_lossy());
-    // MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_WRITE_THROUGH (0x8)
-    let ok = unsafe { MoveFileExW(tmp_w.as_ptr(), dst_w.as_ptr(), 0x0000_0001 | 0x0000_0008) };
-    if ok == 0 {
-        let _ = fs::remove_file(&tmp);
-        false
-    } else {
-        true
-    }
 }
 
 fn record_into(store: &mut HistoryStore, results: &[ProviderUsage], now: i64) -> bool {
@@ -199,8 +168,7 @@ pub fn record(results: &[ProviderUsage]) {
     std::thread::spawn(move || {
         let _write = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if generation == WRITE_GENERATION.load(Ordering::Relaxed) {
-            let _ = fs::create_dir_all(settings_dir());
-            let _ = atomic_write_file(&history_path(), &json);
+            let _ = atomic_write_app_file(&history_path(), json.as_bytes());
         }
     });
 }

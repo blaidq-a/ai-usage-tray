@@ -1,10 +1,10 @@
+use crate::fsutil::atomic_write_app_file_in;
 use crate::i18n;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::ptr;
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB,
@@ -292,19 +292,14 @@ impl Default for AppSettings {
     }
 }
 
+pub const PROVIDER_IDS: [&str; 7] = [
+    "claude", "antigravity", "codex", "gemini", "copilot", "cursor", "openrouter",
+];
+
 impl AppSettings {
     pub fn ensure_default_providers(&mut self) {
-        let all_ids = [
-            "claude",
-            "antigravity",
-            "codex",
-            "gemini",
-            "copilot",
-            "cursor",
-            "openrouter",
-        ];
         let first_setup = self.providers.is_empty();
-        for id in all_ids {
+        for id in PROVIDER_IDS {
             if !self.providers.iter().any(|p| p.id.eq_ignore_ascii_case(id)) {
                 let enabled = if first_setup {
                     id == "claude" || id == "antigravity"
@@ -395,14 +390,14 @@ pub fn load_settings() -> AppSettings {
 }
 
 pub fn save_settings(settings: &AppSettings) -> io::Result<()> {
-    fs::create_dir_all(settings_dir())?;
-    write_settings(&settings_file_path(), settings, protect_string)?;
+    write_settings(&settings_file_path(), &local_app_data(), settings, protect_string)?;
     set_startup_enabled(settings.start_with_windows);
     Ok(())
 }
 
 fn write_settings(
     path: &Path,
+    root: &Path,
     settings: &AppSettings,
     protect: impl Fn(&str) -> io::Result<String>,
 ) -> io::Result<()> {
@@ -413,23 +408,7 @@ fn write_settings(
         }
     }
     let bytes = serde_json::to_vec_pretty(&to_save)?;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let (temp, mut file) = loop {
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
-        match fs::File::create_new(&temp) {
-            Ok(file) => break (temp, file),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    };
-    let written = file.write_all(&bytes).and_then(|_| file.sync_all());
-    drop(file);
-    let result = written.and_then(|_| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
+    atomic_write_app_file_in(path, &bytes, root)
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -618,17 +597,18 @@ mod tests {
 
     #[test]
     fn encryption_failure_preserves_previous_settings() {
-        let path = std::env::temp_dir().join(format!("ai-tray-save-{}.json", std::process::id()));
+        let root = std::env::temp_dir();
+        let path = root.join(format!("ai-tray-save-{}.json", std::process::id()));
         let mut settings = AppSettings::default();
-        write_settings(&path, &settings, protect_string).unwrap();
+        write_settings(&path, &root, &settings, protect_string).unwrap();
         let previous = fs::read(&path).unwrap();
         settings.set_token("codex", "test-secret".into());
-        let result = write_settings(&path, &settings, |_| Err(io::Error::other("unavailable")));
+        let result = write_settings(&path, &root, &settings, |_| Err(io::Error::other("unavailable")));
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), previous);
 
         settings.compact_mode = true;
-        write_settings(&path, &settings, |_| Ok("protected-value".into())).unwrap();
+        write_settings(&path, &root, &settings, |_| Ok("protected-value".into())).unwrap();
         let saved: AppSettings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(saved.compact_mode);
         assert_eq!(saved.token_for("codex"), "protected-value");

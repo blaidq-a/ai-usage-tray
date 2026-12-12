@@ -6,7 +6,10 @@ foreach ($procName in @("AIUsageTray", "AIUsageTray_v2", "AIUsageTray_v3")) {
 Start-Sleep -Milliseconds 300
 
 Write-Host "Building native Rust + Win32 release binary..." -ForegroundColor Cyan
+# cargo writes progress/warnings to stderr; don't let "Stop" turn them into errors when redirected.
+$ErrorActionPreference = "Continue"
 cargo build --release
+$ErrorActionPreference = "Stop"
 if ($LASTEXITCODE -ne 0) {
     throw "Cargo build failed (exit code: $LASTEXITCODE)"
 }

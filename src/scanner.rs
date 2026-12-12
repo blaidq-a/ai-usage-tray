@@ -9,13 +9,19 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions, ReadDir};
 use std::io::{self, BufReader, Read, Write};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileType, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TRAVERSE, FILE_TYPE_DISK,
+};
 
 const MAX_ID_CHARS: usize = 128;
 const MAX_MODELS_PER_DAY: usize = 64;
@@ -29,7 +35,62 @@ const MAX_WALK_DEPTH: usize = 8;
 const MAX_WALK_FILES: usize = 20_000;
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_GEMINI_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const MAX_SCAN_ENTRIES: usize = 200_000;
+const MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_SCAN_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+
+struct ScanBudget {
+    entries_left: usize,
+    bytes_left: u64,
+    deadline: Instant,
+}
+
+impl Default for ScanBudget {
+    fn default() -> Self {
+        Self {
+            entries_left: MAX_SCAN_ENTRIES,
+            bytes_left: MAX_SCAN_BYTES,
+            deadline: Instant::now() + MAX_SCAN_TIME,
+        }
+    }
+}
+
+impl ScanBudget {
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+}
+
+struct ScanReader<'a> {
+    file: &'a File,
+    budget: &'a mut ScanBudget,
+    bytes_read: u64,
+}
+
+impl Read for ScanReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // The deadline is checked between synchronous filesystem operations.
+        if self.budget.expired() {
+            return Err(io::Error::other("scan deadline reached"));
+        }
+        let limit = self.budget.bytes_left.min(buf.len() as u64) as usize;
+        if limit == 0 {
+            // Allow EOF when the last file ended exactly at the total byte limit.
+            return if self.file.metadata()?.len() <= self.bytes_read {
+                Ok(0)
+            } else {
+                Err(io::Error::other("scan byte limit reached"))
+            };
+        }
+        let read = self.file.read(&mut buf[..limit])?;
+        self.budget.bytes_left -= read as u64;
+        self.bytes_read += read as u64;
+        Ok(read)
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct ModelTokens {
@@ -233,8 +294,7 @@ fn save_cache(cache: &Mutex<ScanCache>) -> io::Result<()> {
     atomic_write_app_file(&cache_path(), &json.0)
 }
 
-fn file_meta_key(path: &Path) -> Option<(u64, i64)> {
-    let meta = fs::metadata(path).ok()?;
+fn file_meta_key(meta: &fs::Metadata) -> Option<(u64, i64)> {
     let len = meta.len();
     let mtime = meta
         .modified()
@@ -249,16 +309,50 @@ fn plain_directory(meta: &fs::Metadata) -> bool {
     meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
 }
 
-fn safe_scan_root(home: &Path, root: &Path) -> bool {
-    let Ok(relative) = root.strip_prefix(home) else { return false };
+fn open_scan_directory(path: &Path) -> Option<File> {
+    let directory = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    plain_directory(&directory.metadata().ok()?).then_some(directory)
+}
+
+fn open_scan_directories(home: &Path, directory: &Path) -> Option<Vec<File>> {
+    let relative = directory.strip_prefix(home).ok()?;
     let mut path = home.to_path_buf();
-    relative.components().all(|part| {
+    let mut handles = Vec::new();
+    for part in relative.components() {
         if !matches!(part, Component::Normal(_)) {
-            return false;
+            return None;
         }
         path.push(part);
-        fs::symlink_metadata(&path).is_ok_and(|meta| plain_directory(&meta))
-    })
+        handles.push(open_scan_directory(&path)?);
+    }
+    Some(handles)
+}
+
+fn open_scan_file(home: &Path, path: &Path, max_bytes: u64) -> Option<(File, fs::Metadata)> {
+    let _directories = open_scan_directories(home, path.parent()?)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file()
+        && meta.len() <= max_bytes
+        && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        && unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_DISK)
+        .then_some((file, meta))
+}
+
+fn read_scan_directory(path: &Path) -> Option<(ReadDir, File)> {
+    let handle = open_scan_directory(path)?;
+    // Keep the checked directory open without delete sharing. std::fs still
+    // enumerates by path, so a change to reparse data in place can race the listing.
+    Some((fs::read_dir(path).ok()?, handle))
 }
 
 fn newest_scan_files(
@@ -266,25 +360,33 @@ fn newest_scan_files(
     roots: &[PathBuf],
     max_files: usize,
     max_bytes: u64,
+    budget: &mut ScanBudget,
     accepts: impl Fn(&Path) -> bool,
 ) -> impl Iterator<Item = (SystemTime, PathBuf)> {
     // Keep only the newest matching files across all roots, with the oldest at the heap top.
     let mut candidates = BinaryHeap::new();
-    for root in roots {
-        if !safe_scan_root(home, root) {
-            continue;
+    'roots: for root in roots {
+        if budget.entries_left == 0 || budget.expired() {
+            break;
         }
-        let Ok(entries) = fs::read_dir(root) else { continue };
+        let Some(_ancestors) = open_scan_directories(home, root) else {
+            continue;
+        };
+        let Some(entries) = read_scan_directory(root) else { continue };
         let mut stack = vec![entries];
-        while let Some(entries) = stack.last_mut() {
+        while let Some((entries, _)) = stack.last_mut() {
+            if budget.entries_left == 0 || budget.expired() {
+                break 'roots;
+            }
             let Some(entry) = entries.next() else {
                 stack.pop();
                 continue;
             };
+            budget.entries_left -= 1;
             let Ok(entry) = entry else { continue };
             let Ok(meta) = entry.metadata() else { continue };
             if stack.len() <= MAX_WALK_DEPTH && plain_directory(&meta) {
-                if let Ok(children) = fs::read_dir(entry.path()) {
+                if let Some(children) = read_scan_directory(&entry.path()) {
                     stack.push(children);
                 }
             } else if meta.is_file()
@@ -453,14 +555,8 @@ fn short_model_name(raw: &str) -> String {
 }
 
 /// Streams a single JSONL file with bounded memory (never buffers huge base64 lines).
-fn stream_lines_bounded<F: FnMut(&str, &str)>(path: &Path, mut on_line: F) -> bool {
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
-    if !file.metadata().is_ok_and(|meta| meta.len() <= MAX_FILE_BYTES) {
-        return false;
-    }
-    let mut file = file.take(MAX_FILE_BYTES + 1);
+fn stream_lines_bounded<F: FnMut(&str, &str)>(reader: impl Read, mut on_line: F) -> bool {
+    let mut file = reader.take(MAX_FILE_BYTES + 1);
     const CHUNK: usize = 64 * 1024;
     const MAX_HEAD: usize = 2048;
     const MAX_TAIL: usize = 4096;
@@ -561,12 +657,12 @@ fn append_tail(tail: &mut Vec<u8>, seg: &[u8], max_tail: usize) {
     }
 }
 
-fn parse_claude_file(path: &Path) -> (CachedFileEntry, bool) {
+fn parse_claude_file(reader: impl Read) -> (CachedFileEntry, bool) {
     let mut entry = CachedFileEntry::default();
     let mut seen_ids = RecentClaudeIds::default();
     let today = Local::now().format("%Y-%m-%d").to_string();
 
-    let complete = stream_lines_bounded(path, |head, tail| {
+    let complete = stream_lines_bounded(reader, |head, tail| {
         // Only count real assistant message events — ignore user/attachment/api-request-blob lines.
         // The top-level `"type":"assistant"` comes AFTER the nested `message` object (which has its
         // own `"type":"message"` / content `"type":"text"`), so a first-match key lookup is wrong.
@@ -633,7 +729,7 @@ fn parse_claude_file(path: &Path) -> (CachedFileEntry, bool) {
     (entry, complete)
 }
 
-fn parse_codex_file(path: &Path) -> (CachedFileEntry, bool) {
+fn parse_codex_file(reader: impl Read) -> (CachedFileEntry, bool) {
     let mut entry = CachedFileEntry::default();
     let mut last_in: u64 = 0;
     let mut last_cached: u64 = 0;
@@ -641,7 +737,7 @@ fn parse_codex_file(path: &Path) -> (CachedFileEntry, bool) {
     let mut current_model = "codex".to_string();
     let today = Local::now().format("%Y-%m-%d").to_string();
 
-    let complete = stream_lines_bounded(path, |head, tail| {
+    let complete = stream_lines_bounded(reader, |head, tail| {
         if let Some(m) = extract_json_str(head, "model").or_else(|| extract_json_str(tail, "model"))
         {
             if !m.is_empty() {
@@ -809,12 +905,8 @@ fn deserialize_gemini_messages<'de, D: Deserializer<'de>>(deserializer: D) -> Re
     deserializer.deserialize_seq(Messages)
 }
 
-fn parse_gemini_session_file(path: &Path) -> Option<CachedFileEntry> {
-    let file = File::open(path).ok()?;
-    if file.metadata().ok()?.len() > MAX_GEMINI_FILE_BYTES {
-        return None;
-    }
-    let mut limited = file.take(MAX_GEMINI_FILE_BYTES + 1);
+fn parse_gemini_session_file(reader: impl Read) -> Option<CachedFileEntry> {
+    let mut limited = reader.take(MAX_GEMINI_FILE_BYTES + 1);
     let session: GeminiSession = serde_json::from_reader(BufReader::new(&mut limited)).ok()?;
     // Detect a file that grew past the limit between the metadata check and the read.
     (limited.limit() > 0).then_some(session.messages)
@@ -828,6 +920,23 @@ enum ScannerKind {
 }
 
 fn aggregate_cached_files(home: &Path, roots: &[PathBuf], kind: ScannerKind, days: i64) -> LocalUsageStats {
+    let mut budget = ScanBudget::default();
+    let cache = get_cache();
+    let (stats, dirty) = aggregate_with_budget(home, roots, kind, days, cache, &mut budget);
+    if dirty {
+        let _ = save_cache(cache);
+    }
+    stats
+}
+
+fn aggregate_with_budget(
+    home: &Path,
+    roots: &[PathBuf],
+    kind: ScannerKind,
+    days: i64,
+    cache: &Mutex<ScanCache>,
+    budget: &mut ScanBudget,
+) -> (LocalUsageStats, bool) {
     let mut stats = LocalUsageStats {
         is_token_based: true,
         ..Default::default()
@@ -845,17 +954,17 @@ fn aggregate_cached_files(home: &Path, roots: &[PathBuf], kind: ScannerKind, day
 
     let mut dirty = false;
     let mut had_files = false;
-    let cache = get_cache();
     {
         let accepts = |path: &Path| {
             path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext))
                 && (!gemini || path.file_name().and_then(|name| name.to_str())
                     .is_some_and(|name| name.starts_with("session-")))
         };
-        let mut visit = |path: &Path| {
+        let mut visit = |path: &Path, budget: &mut ScanBudget| {
             let generation = NEXT_SCAN_GENERATION.fetch_add(1, Ordering::Relaxed);
-            let Some((len, mtime)) = file_meta_key(path) else { return };
-            if mtime < cutoff || len > max_bytes {
+            let Some((file, meta)) = open_scan_file(home, path, max_bytes) else { return };
+            let Some((len, mtime)) = file_meta_key(&meta) else { return };
+            if mtime < cutoff {
                 return;
             }
             had_files = true;
@@ -867,22 +976,23 @@ fn aggregate_cached_files(home: &Path, roots: &[PathBuf], kind: ScannerKind, day
             let (entry, cacheable) = match cached {
                 Some(entry) => (entry, false),
                 None => {
+                    let reader = ScanReader { file: &file, budget, bytes_read: 0 };
                     let (mut parsed, complete) = match kind {
-                        ScannerKind::Claude => parse_claude_file(path),
-                        ScannerKind::Codex => parse_codex_file(path),
+                        ScannerKind::Claude => parse_claude_file(reader),
+                        ScannerKind::Codex => parse_codex_file(reader),
                         ScannerKind::Gemini => {
-                            let Some(entry) = parse_gemini_session_file(path) else { return };
+                            let Some(entry) = parse_gemini_session_file(reader) else { return };
                             (entry, true)
                         }
                     };
                     parsed.length = len;
                     parsed.modified_secs = mtime;
                     parsed.generation = generation;
-                    let after = file_meta_key(path);
-                    if after.is_some_and(|(len, _)| len > max_bytes) {
+                    let after = file.metadata().ok();
+                    if after.as_ref().is_some_and(|meta| meta.len() > max_bytes) {
                         return;
                     }
-                    (parsed, complete && after == Some((len, mtime)))
+                    (parsed, complete && after.as_ref().and_then(file_meta_key) == Some((len, mtime)))
                 }
             };
 
@@ -921,16 +1031,16 @@ fn aggregate_cached_files(home: &Path, roots: &[PathBuf], kind: ScannerKind, day
                 dirty |= cache.merge(key, entry);
             }
         };
-        for (_, path) in newest_scan_files(home, roots, MAX_WALK_FILES, max_bytes, accepts) {
-            visit(&path);
+        for (_, path) in newest_scan_files(home, roots, MAX_WALK_FILES, max_bytes, budget, accepts) {
+            if budget.expired() || budget.bytes_left == 0 {
+                break;
+            }
+            visit(&path, budget);
         }
-    }
-    if dirty {
-        let _ = save_cache(cache);
     }
 
     if !had_files {
-        return LocalUsageStats::default();
+        return (LocalUsageStats::default(), dirty);
     }
     stats.cost_is_estimate = any_estimate;
 
@@ -965,7 +1075,7 @@ fn aggregate_cached_files(home: &Path, roots: &[PathBuf], kind: ScannerKind, day
     models.truncate(3);
     stats.top_models = models;
     stats.has_data = stats.week_tokens > 0 || stats.week_events > 0;
-    stats
+    (stats, dirty)
 }
 
 pub fn scan_claude_usage(days: i64) -> LocalUsageStats {
@@ -994,19 +1104,20 @@ pub fn scan_gemini_usage(days: i64) -> LocalUsageStats {
 }
 
 pub fn scan_antigravity_activity(days: i64) -> LocalUsageStats {
+    let mut budget = ScanBudget::default();
     let mut stats = LocalUsageStats {
         is_token_based: false,
         ..Default::default()
     };
     let home = user_home();
     let root = home.join(".gemini").join("antigravity").join("brain");
-    if !safe_scan_root(&home, &root) {
+    if open_scan_directories(&home, &root).is_none() {
         return stats;
     }
     let today = Local::now().date_naive();
     let start_day = today - Duration::days(days - 1);
     let mut counts: HashMap<NaiveDate, u32> = HashMap::new();
-    for (mtime, _) in newest_scan_files(&home, &[root], MAX_WALK_FILES, MAX_FILE_BYTES, |_| true) {
+    for (mtime, _) in newest_scan_files(&home, &[root], MAX_WALK_FILES, MAX_FILE_BYTES, &mut budget, |_| true) {
         let date = DateTime::<Local>::from(mtime).date_naive();
         if (start_day..=today).contains(&date) {
             let count = counts.entry(date).or_insert(0);
@@ -1059,7 +1170,7 @@ mod tests {
             }).to_string())
             .collect();
         fs::write(&path, lines.join("\n")).unwrap();
-        let (entry, complete) = parse_codex_file(&path);
+        let (entry, complete) = parse_codex_file(File::open(&path).unwrap());
         assert!(complete);
         fs::remove_file(path).unwrap();
         let models = entry.day_models.values().next().unwrap();
@@ -1113,7 +1224,7 @@ mod tests {
             "tokens":{"input":20,"output":3,"cached":4,"thoughts":2,"total":999}},
             {"model":"gemini-2.5-flash","timestamp":"invalid","tokens":{"output":10}}]}"#;
         fs::write(&path, raw).unwrap();
-        let entry = parse_gemini_session_file(&path).unwrap();
+        let entry = parse_gemini_session_file(File::open(&path).unwrap()).unwrap();
         let today = Local::now().format("%Y-%m-%d").to_string();
         let models = &entry.day_models[&today];
         let pro = &models["gemini-2.5-pro"];
@@ -1132,9 +1243,9 @@ mod tests {
         file.write_all(json).unwrap();
         io::copy(&mut io::repeat(b' ').take(limit - json.len() as u64), &mut file).unwrap();
         drop(file);
-        assert!(parse_gemini_session_file(&path).is_some());
+        assert!(parse_gemini_session_file(File::open(&path).unwrap()).is_some());
         File::options().append(true).open(&path).unwrap().write_all(b" ").unwrap();
-        assert!(parse_gemini_session_file(&path).is_none());
+        assert!(parse_gemini_session_file(File::open(&path).unwrap()).is_none());
         fs::remove_file(path).unwrap();
     }
 
@@ -1163,19 +1274,116 @@ mod tests {
         fs::write(target.join("outside.jsonl"), b"record\n").unwrap();
         let large = root.join("large.jsonl");
         File::create(&large).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
-        assert!(!stream_lines_bounded(&large, |_, _| panic!("oversize file was read")));
+        assert!(open_scan_file(&base, &large, MAX_FILE_BYTES).is_none());
 
         let link = root.join("junction");
         crate::fsutil::test_support::create_junction(&link, &target);
-        let found: Vec<_> = newest_scan_files(&base, &[root.clone()], MAX_WALK_FILES, MAX_FILE_BYTES, |_| true)
+        let found: Vec<_> = newest_scan_files(&base, &[root.clone()], MAX_WALK_FILES, MAX_FILE_BYTES, &mut ScanBudget::default(), |_| true)
             .map(|(_, path)| path).collect();
         assert_eq!(found, [root.join("normal.jsonl")]);
         fs::create_dir(target.join("nested")).unwrap();
         fs::write(target.join("nested").join("outside.jsonl"), b"record\n").unwrap();
-        assert!(newest_scan_files(&base, &[link.clone(), link.join("nested")], MAX_WALK_FILES, MAX_FILE_BYTES, |_| true)
+        assert!(newest_scan_files(&base, &[link.clone(), link.join("nested")], MAX_WALK_FILES, MAX_FILE_BYTES, &mut ScanBudget::default(), |_| true)
             .next().is_none());
         fs::remove_dir(&link).unwrap();
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn opening_scan_files_rejects_reparse_points() {
+        use std::os::windows::fs::symlink_file;
+        use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+        let base = std::env::temp_dir().join(format!("ai-tray-reparse-{}", std::process::id()));
+        let target = base.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let file = target.join("usage.jsonl");
+        fs::write(&file, b"record\n").unwrap();
+        let junction = base.join("junction");
+        crate::fsutil::test_support::create_junction(&junction, &target);
+        let through_junction = junction.join("usage.jsonl");
+        let direct_allowed = open_scan_file(&base, &file, MAX_FILE_BYTES).is_some();
+        let junction_skipped = open_scan_directory(&junction).is_none()
+            && through_junction.is_file()
+            && open_scan_file(&base, &through_junction, MAX_FILE_BYTES).is_none();
+        let link = base.join("link.jsonl");
+        let symlink_skipped = match symlink_file(&file, &link) {
+            Ok(()) => {
+                let skipped = link.is_file() && open_scan_file(&base, &link, MAX_FILE_BYTES).is_none();
+                fs::remove_file(&link).unwrap();
+                Ok(skipped)
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) => Ok(true),
+            Err(e) => Err(e),
+        };
+        fs::remove_dir(&junction).unwrap();
+        fs::remove_dir_all(base).unwrap();
+        assert!(direct_allowed);
+        assert!(junction_skipped);
+        assert!(symlink_skipped.unwrap());
+    }
+
+    #[test]
+    fn scan_limits_return_partial_usage_and_do_not_cache_truncated_files() {
+        let home = std::env::temp_dir().join(format!("ai-tray-partial-{}", std::process::id()));
+        let roots = [home.join("first"), home.join("second")];
+        for root in &roots {
+            fs::create_dir_all(root).unwrap();
+        }
+        let timestamp = Local::now().to_rfc3339();
+        let record = |tokens| {
+            let line = serde_json::json!({
+                "timestamp": timestamp,
+                "payload": {"info": {"total_token_usage": {
+                    "input_tokens": tokens, "total_tokens": tokens
+                }}}
+            });
+            format!("{line}\n")
+        };
+        let first = roots[0].join("usage.jsonl");
+        let second = roots[1].join("usage.jsonl");
+        let first_record = record(7);
+        let second_record = record(11);
+        fs::write(&first, &first_record).unwrap();
+        let mut file = File::create(&second).unwrap();
+        write!(file, "{}{}", second_record, record(16)).unwrap();
+        let older = SystemTime::now() - std::time::Duration::from_secs(60);
+        file.set_times(fs::FileTimes::new().set_modified(older)).unwrap();
+        drop(file);
+
+        let scan = |budget: &mut ScanBudget, cache: &Mutex<ScanCache>| {
+            aggregate_with_budget(&home, &roots, ScannerKind::Codex, 7, cache, budget).0
+        };
+        let mut entry_limited = ScanBudget { entries_left: 1, ..ScanBudget::default() };
+        let entries = scan(&mut entry_limited, &Mutex::default());
+        let mut byte_limited = ScanBudget {
+            bytes_left: (first_record.len() + second_record.len() + 2) as u64,
+            ..ScanBudget::default()
+        };
+        let cache = Mutex::new(ScanCache::default());
+        let bytes = scan(&mut byte_limited, &cache);
+        let mut expired = ScanBudget { deadline: Instant::now(), ..ScanBudget::default() };
+        let timed = scan(&mut expired, &Mutex::default());
+
+        let file = File::open(&first).unwrap();
+        let mut budget = ScanBudget::default();
+        let mut reader = ScanReader { file: &file, budget: &mut budget, bytes_read: 0 };
+        assert_eq!(reader.read(&mut [0; 1]).unwrap(), 1);
+        reader.budget.deadline = Instant::now();
+        let expired_read = reader.read(&mut [0; 1]);
+        drop(file);
+        fs::remove_dir_all(home).unwrap();
+
+        assert_eq!(entries.week_tokens, 7);
+        assert_eq!(entry_limited.entries_left, 0);
+        assert_eq!(bytes.week_tokens, 18);
+        assert_eq!(byte_limited.bytes_left, 0);
+        let cached = cache.into_inner().unwrap();
+        assert_eq!(cached.files.len(), 1);
+        assert!(cached.files.contains_key(&first.to_string_lossy().to_lowercase()));
+        assert_eq!(timed.week_tokens, 0);
+        assert_eq!(expired.entries_left, MAX_SCAN_ENTRIES);
+        assert!(expired_read.is_err());
     }
 
     #[test]
@@ -1227,7 +1435,7 @@ mod tests {
             let mtime = UNIX_EPOCH + std::time::Duration::from_secs(seconds);
             File::create(path).unwrap().set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
         }
-        let (_, paths): (Vec<_>, Vec<_>) = newest_scan_files(&home, &[first, second], 2, MAX_FILE_BYTES, |path| {
+        let (_, paths): (Vec<_>, Vec<_>) = newest_scan_files(&home, &[first, second], 2, MAX_FILE_BYTES, &mut ScanBudget::default(), |path| {
             path.extension().is_some_and(|ext| ext == "jsonl")
         }).unzip();
         assert_eq!(paths, [newest, recent]);
@@ -1243,7 +1451,7 @@ mod tests {
             fs::write(dir.join(format!("{depth}.jsonl")), b"").unwrap();
             dir.push("child");
         }
-        let found: Vec<_> = newest_scan_files(root.parent().unwrap(), &[root.clone()], MAX_WALK_FILES, MAX_FILE_BYTES, |_| true)
+        let found: Vec<_> = newest_scan_files(root.parent().unwrap(), &[root.clone()], MAX_WALK_FILES, MAX_FILE_BYTES, &mut ScanBudget::default(), |_| true)
             .map(|(_, path)| path.file_name().unwrap().to_owned()).collect();
         assert_eq!(found.len(), MAX_WALK_DEPTH + 1);
         assert!(found.contains(&"8.jsonl".into()));
@@ -1295,7 +1503,7 @@ mod tests {
             lines.push('\n');
         }
         fs::write(&path, lines).unwrap();
-        let (usage, _) = parse_codex_file(&path);
+        let (usage, _) = parse_codex_file(File::open(&path).unwrap());
         fs::remove_file(path).unwrap();
         assert_eq!(entry_day_tokens(&usage, "2026-02-01"), 120);
         assert_eq!(usage.day_events["2026-02-01"], 1);
@@ -1320,7 +1528,7 @@ mod tests {
         let line = r#"{"parentUuid":"x","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}},"requestId":"req_1","type":"assistant","timestamp":"2026-02-01T12:00:00Z"}"#;
         let user = r#"{"message":{"role":"user","content":"\"type\":\"assistant\""},"type":"user","timestamp":"2026-02-01T12:00:00Z"}"#;
         fs::write(&path, format!("{line}\n{line}\n{user}\n")).unwrap();
-        let (usage, _) = parse_claude_file(&path);
+        let (usage, _) = parse_claude_file(File::open(&path).unwrap());
         fs::remove_file(path).unwrap();
         let day: u64 = usage
             .day_models
@@ -1343,7 +1551,7 @@ mod tests {
             }}}
         });
         fs::write(&path, format!("{line}\n")).unwrap();
-        let (usage, _) = parse_codex_file(&path);
+        let (usage, _) = parse_codex_file(File::open(&path).unwrap());
         fs::remove_file(path).unwrap();
         let first = usage
             .day_models
@@ -1365,7 +1573,7 @@ mod tests {
         // Event 2: legacy format without cache_creation breakdown -> 1M billed at 5m tier ($5)
         let legacy_line = r#"{"message":{"id":"msg_2","role":"assistant","model":"claude-opus-5-5","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":1000000,"cache_read_input_tokens":0}},"requestId":"req_2","type":"assistant","timestamp":"2026-02-01T13:00:00Z"}"#;
         fs::write(&path, format!("{split_line}\n{legacy_line}\n")).unwrap();
-        let (usage, _) = parse_claude_file(&path);
+        let (usage, _) = parse_claude_file(File::open(&path).unwrap());
         fs::remove_file(path).unwrap();
 
         let toks = usage
@@ -1422,7 +1630,7 @@ mod tests {
             }).to_string())
             .collect();
         fs::write(&path, lines.join("\n")).unwrap();
-        let (usage, _) = parse_codex_file(&path);
+        let (usage, _) = parse_codex_file(File::open(&path).unwrap());
         fs::remove_file(path).unwrap();
         let models = usage.day_models.values().next().unwrap();
         assert_eq!(models.len(), 2);

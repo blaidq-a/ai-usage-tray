@@ -1,18 +1,31 @@
 use std::collections::hash_map::RandomState;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File};
 use std::hash::BuildHasher;
 use std::io::{self, Write};
+use std::mem::{offset_of, size_of, MaybeUninit};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf, Prefix};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::{
+    AddAccessAllowedAce, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TokenUser, ACCESS_ALLOWED_ACE, ACL,
+    ACL_REVISION, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+    SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetVolumeInformationByHandleW, CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+};
+use windows_sys::Win32::System::SystemServices::{FILE_PERSISTENT_ACLS, SECURITY_DESCRIPTOR_REVISION};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
 const MAX_PATH: usize = 260;
@@ -48,6 +61,98 @@ fn unique_sibling(path: &Path, name: &OsStr, extension: &str) -> PathBuf {
     path.with_file_name(sibling)
 }
 
+fn with_current_user_sid<T>(use_sid: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T> {
+    #[repr(C)]
+    struct TokenUserBuffer {
+        user: TOKEN_USER,
+        sid_storage: [u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()],
+    }
+
+    let mut token = ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // OpenProcessToken returns an owned handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut user = MaybeUninit::<TokenUserBuffer>::uninit();
+    let mut returned = 0;
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            user.as_mut_ptr().cast(),
+            size_of::<TokenUserBuffer>() as u32,
+            &mut returned,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // The SID points into the buffer, which stays in place until the callback returns.
+    use_sid(unsafe { (*user.as_ptr()).user.User.Sid })
+}
+
+fn create_private_temp(path: &Path) -> io::Result<File> {
+    let path = wide_file_path(path)?;
+    with_current_user_sid(|sid| {
+        const ACL_WORDS: usize = (size_of::<ACL>()
+            + offset_of!(ACCESS_ALLOWED_ACE, SidStart)
+            + SECURITY_MAX_SID_SIZE as usize)
+            .div_ceil(size_of::<u32>());
+        let mut acl_storage = [0u32; ACL_WORDS];
+        let acl = acl_storage.as_mut_ptr().cast::<ACL>();
+        let mut descriptor = MaybeUninit::<SECURITY_DESCRIPTOR>::uninit();
+        let descriptor = descriptor.as_mut_ptr().cast();
+        // Create the file with one explicit ACE for the current user and disable inheritance.
+        if unsafe {
+            InitializeAcl(acl, size_of::<[u32; ACL_WORDS]>() as u32, ACL_REVISION) == 0
+                || AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, sid) == 0
+                || InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION) == 0
+                || SetSecurityDescriptorDacl(descriptor, 1, acl, 0) == 0
+                || SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0
+        } {
+            return Err(io::Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                0,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_handle(handle) })
+    })
+}
+
+fn check_acl_support(file: &File) -> io::Result<()> {
+    let mut flags = 0;
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(), ptr::null_mut(), 0, ptr::null_mut(), ptr::null_mut(),
+            &mut flags, ptr::null_mut(), 0,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & FILE_PERSISTENT_ACLS == 0 {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "file system does not enforce ACLs"));
+    }
+    Ok(())
+}
+
 pub fn atomic_write_if(
     path: &Path,
     bytes: &[u8],
@@ -68,18 +173,15 @@ fn atomic_write_with(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;
     let (temp, mut file) = loop {
         let temp = unique_sibling(&path, name, "tmp");
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&temp)
-        {
+        match create_private_temp(&temp) {
             Ok(file) => break (temp, file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     };
-    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    let written = check_acl_support(&file)
+        .and_then(|_| file.write_all(bytes))
+        .and_then(|_| file.sync_all());
     drop(file);
     let result = written.and_then(|_| {
         let exists = match fs::symlink_metadata(&path) {
@@ -237,6 +339,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
 
     fn test_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -265,6 +368,65 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::remove_file(legacy_temp).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_temp_has_a_protected_user_only_dacl() {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            EqualSid, GetAce, GetSecurityDescriptorControl, DACL_SECURITY_INFORMATION,
+        };
+        use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+        use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = test_dir("protected-temp");
+        let path = dir.join("credentials.json");
+        fs::write(&path, b"original").unwrap();
+        let mut protected = false;
+        let changed = atomic_write_with(&path, b"refreshed", || Ok(true), |dest, temp, backup| {
+            let file = OpenOptions::new().access_mode(READ_CONTROL).open(temp)?;
+            protected = with_current_user_sid(|sid| {
+                let mut dacl = ptr::null_mut();
+                let mut descriptor = ptr::null_mut();
+                let status = unsafe {
+                    GetSecurityInfo(
+                        file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                        ptr::null_mut(), ptr::null_mut(), &mut dacl, ptr::null_mut(), &mut descriptor,
+                    )
+                };
+                if status != 0 {
+                    return Err(io::Error::from_raw_os_error(status as i32));
+                }
+                let mut control = 0;
+                let mut revision = 0;
+                let mut ace = ptr::null_mut();
+                let protected = unsafe {
+                    let protected = GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
+                        && control & SE_DACL_PROTECTED != 0
+                        && !dacl.is_null()
+                        && (*dacl).AceCount == 1
+                        && GetAce(dacl, 0, &mut ace) != 0;
+                    let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+                    let only_user = protected
+                        && (*ace).Header.AceType == ACCESS_ALLOWED_ACE_TYPE as u8
+                        && (*ace).Header.AceFlags == 0
+                        && (*ace).Mask == FILE_ALL_ACCESS
+                        && EqualSid(sid, ptr::addr_of_mut!((*ace).SidStart).cast()) != 0;
+                    LocalFree(descriptor);
+                    only_user
+                };
+                Ok(protected)
+            })?;
+            drop(file);
+            replace_file(dest, temp, backup)
+        });
+        let remaining = fs::read_dir(&dir).unwrap().count();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(changed.unwrap());
+        assert!(protected);
+        assert_eq!(remaining, 1);
     }
 
     #[test]

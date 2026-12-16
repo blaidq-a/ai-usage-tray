@@ -131,11 +131,21 @@ const WM_SPRITE_FRAME: u32 = 0x8000 + 26;
 /// Window of the sprite the vsync thread is pacing (0 = stop), and whether a frame is queued.
 static VSYNC_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static FRAME_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Milliseconds since `EPOCH` of the last vsync-driven frame; the fallback timer ticks when stale.
+static LAST_FRAME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn now_ms() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 /// Paces frames to the display: one WM_SPRITE_FRAME per vblank, never more than one queued.
 fn start_vsync(hwnd: isize) {
     use std::sync::atomic::Ordering;
     VSYNC_HWND.store(hwnd, Ordering::SeqCst);
+    // A frame message queued for an earlier, destroyed sprite never arrives; don't wait for it.
+    FRAME_PENDING.store(false, Ordering::SeqCst);
+    LAST_FRAME_MS.store(now_ms(), Ordering::SeqCst);
     std::thread::spawn(move || {
         while VSYNC_HWND.load(Ordering::SeqCst) == hwnd {
             let waited = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } >= 0;
@@ -600,12 +610,17 @@ unsafe extern "system" fn sprite_wnd_proc(
     match msg {
         WM_SPRITE_FRAME => {
             FRAME_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+            LAST_FRAME_MS.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
             tick(id);
             0
         }
         WM_TIMER if wparam == TIMER_ID => {
-            // Only a fallback: skip when the vsync thread already paces this window.
-            if VSYNC_HWND.load(std::sync::atomic::Ordering::SeqCst) != id {
+            // Only a fallback: tick when the vsync thread is not pacing this window or its frames
+            // stalled, so the sprite can never freeze in place.
+            let paced = VSYNC_HWND.load(std::sync::atomic::Ordering::SeqCst) == id
+                && now_ms().saturating_sub(LAST_FRAME_MS.load(std::sync::atomic::Ordering::SeqCst)) < 50;
+            if !paced {
+                FRAME_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
                 tick(id);
             }
             0

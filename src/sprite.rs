@@ -123,7 +123,33 @@ fn flight_pos(mode: FlightMode, from: (f32, f32), to: (f32, f32), t: f32) -> (f3
 // ---------------------------------------------------------------------------------------------
 
 const TIMER_ID: usize = 0x5350;
-const FRAME_MS: u32 = 16;
+/// Fallback tick if the vsync thread is not running (DWM off); the vsync thread drives frames.
+const FRAME_MS: u32 = 33;
+/// Posted by the vsync thread once per display refresh.
+const WM_SPRITE_FRAME: u32 = 0x8000 + 26;
+
+/// Window of the sprite the vsync thread is pacing (0 = stop), and whether a frame is queued.
+static VSYNC_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static FRAME_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Paces frames to the display: one WM_SPRITE_FRAME per vblank, never more than one queued.
+fn start_vsync(hwnd: isize) {
+    use std::sync::atomic::Ordering;
+    VSYNC_HWND.store(hwnd, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        while VSYNC_HWND.load(Ordering::SeqCst) == hwnd {
+            let waited = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } >= 0;
+            if !waited {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            if !FRAME_PENDING.swap(true, Ordering::SeqCst)
+                && unsafe { PostMessageW(hwnd as _, WM_SPRITE_FRAME, 0, 0) } == 0
+            {
+                FRAME_PENDING.store(false, Ordering::SeqCst);
+            }
+        }
+    });
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -146,8 +172,10 @@ struct Layout {
 fn layout(size: i32) -> Layout {
     let s = size as f32;
     let k = (s / 32.0).max(0.75);
-    let pad_x = (130.0 * k).ceil() as i32;
-    let pad_top = (1.7 * s + 34.0 * k).ceil() as i32;
+    // Room for the bubble at its minimum readable size (see draw_bubble).
+    let bubble_extra = (2.0 * (11.0 * k).max(12.5) - 24.0 * k).max(0.0);
+    let pad_x = (130.0 * k).max(125.0).ceil() as i32;
+    let pad_top = (1.7 * s + 34.0 * k + bubble_extra).ceil() as i32;
     let pad_bottom = (1.4 * s + 6.0 * k).ceil() as i32;
     Layout {
         k,
@@ -295,10 +323,12 @@ fn draw_bubble(cv: &gfx::Canvas, text: &str, lay: &Layout, anchor_x: f32, gap: f
         return;
     }
     let k = lay.k;
-    let fs = 11.0 * k;
-    let bh = 24.0 * k;
-    let tw = cv.measure_text_width(text, fs, false);
-    let bw = (tw + 16.0 * k).max(30.0 * k).min(lay.w as f32 - 6.0);
+    // Never below a comfortable reading size, whatever the logo's size.
+    let fs = (11.0 * k).max(12.5);
+    let bh = (fs * 2.0).round();
+    let pad = (fs * 0.9).round();
+    let tw = cv.measure_text_width(text, fs, true);
+    let bw = (tw + 2.0 * pad).max(30.0 * k).min(lay.w as f32 - 6.0);
     let bx = (anchor_x - bw / 2.0).clamp(3.0, (lay.w as f32 - 3.0 - bw).max(3.0));
     let by = (lay.pad_top as f32 - gap - 6.0 * k - bh).max(1.0);
     let tx = anchor_x.clamp(bx + 10.0 * k, (bx + bw - 10.0 * k).max(bx + 10.0 * k));
@@ -322,7 +352,7 @@ fn draw_bubble(cv: &gfx::Canvas, text: &str, lay: &Layout, anchor_x: f32, gap: f
         ],
         fill,
     );
-    cv.draw_text(text, bx, by, bw, bh, fs, false, argb(255, 30, 30, 40), Align::Center);
+    cv.draw_text(text, bx, by, bw, bh, fs, true, argb(255, 20, 20, 28), Align::Center);
 }
 
 /// Draws the current frame into the DIB and pushes it to the layered window.
@@ -560,18 +590,6 @@ fn release_requested(hwnd: isize) {
     }
 }
 
-fn mouse_moved(hwnd: isize) {
-    let mut guard = lock_sprite();
-    if let Some(st) = guard.as_mut() {
-        if st.hwnd == hwnd && st.phase == Phase::Dragging {
-            if let Some((x, y)) = cursor_pos() {
-                st.pos = (x as f32 - st.grab_off.0, y as f32 - st.grab_off.1);
-                render(st);
-            }
-        }
-    }
-}
-
 unsafe extern "system" fn sprite_wnd_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     msg: u32,
@@ -580,14 +598,20 @@ unsafe extern "system" fn sprite_wnd_proc(
 ) -> LRESULT {
     let id = hwnd as isize;
     match msg {
-        WM_TIMER if wparam == TIMER_ID => {
+        WM_SPRITE_FRAME => {
+            FRAME_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
             tick(id);
             0
         }
-        WM_MOUSEMOVE => {
-            mouse_moved(id);
+        WM_TIMER if wparam == TIMER_ID => {
+            // Only a fallback: skip when the vsync thread already paces this window.
+            if VSYNC_HWND.load(std::sync::atomic::Ordering::SeqCst) != id {
+                tick(id);
+            }
             0
         }
+        // Frames follow the cursor on each vsync tick; drawing per mouse message doubled the work.
+        WM_MOUSEMOVE => 0,
         WM_LBUTTONUP => {
             release_requested(id);
             0
@@ -611,6 +635,9 @@ unsafe extern "system" fn sprite_wnd_proc(
         WM_ERASEBKGND => 1,
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_ID);
+            let _ = VSYNC_HWND.compare_exchange(
+                id, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst,
+            );
             let taken = {
                 let mut guard = lock_sprite();
                 if guard.as_ref().map(|s| s.hwnd == id).unwrap_or(false) {
@@ -750,6 +777,7 @@ unsafe fn create(
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     SetCapture(hwnd);
     SetTimer(hwnd, TIMER_ID, FRAME_MS, None);
+    start_vsync(hwnd as isize);
     true
 }
 

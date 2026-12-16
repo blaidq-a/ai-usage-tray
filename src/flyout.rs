@@ -1997,11 +1997,21 @@ unsafe extern "system" fn flyout_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         sprite::WM_SPRITE_LANDED => {
-            {
+            let pinned = {
                 let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(id) = st.dragged.take() {
                     st.landing = Some((id, Instant::now()));
                 }
+                st.pinned
+            };
+            // While the logo was out, losing focus did not hide the flyout. Take focus back so the
+            // next click elsewhere closes it again; if Windows refuses, close it now.
+            if !pinned
+                && windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() != hwnd
+                && SetForegroundWindow(hwnd) == 0
+            {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
             }
             ensure_anim_timer(hwnd);
             InvalidateRect(hwnd, ptr::null(), 0);

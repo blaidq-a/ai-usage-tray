@@ -6,6 +6,8 @@ use crate::i18n;
 use crate::models::{AppSettings, LocalUsageStats, ProviderUsage};
 use crate::providers;
 use crate::reactions;
+use crate::reset_credits::RedeemOutcome;
+use crate::sprite::{self, FlightLines, SpriteHome};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::ptr;
@@ -13,13 +15,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SelectObject, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, MessageBoxW, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos,
@@ -27,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
     ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
     SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT,
     WM_SHOWWINDOW, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -64,6 +66,20 @@ const TIMER_REDEEM_MSG: usize = 204;
 const REDEEM_MSG_SECS: u64 = 6;
 const SHAKE_MS: u64 = 420;
 const REACTION_MS: u64 = 2400;
+const ANGRY_SHAKE_MS: u64 = 700;
+const TIMER_ANIM: usize = 205;
+const ANIM_TICK_MS: u32 = 16;
+const COMBO_WINDOW_MS: u64 = 2000;
+const COMBO_CLICKS: usize = 5;
+const APP_ANIM_MS: u64 = 900;
+const BURST_MS: u64 = 1200;
+const LANDING_MS: u64 = 300;
+const HOVER_SCALE: f32 = 1.08;
+const HOVER_EASE_MS: f32 = 120.0;
+const DRAG_THRESHOLD_PX: f32 = 6.0;
+const BURST_GRAVITY: f32 = 420.0;
+const APP_KEY: &str = "app";
+const MK_LBUTTON: usize = 0x0001;
 
 #[derive(Clone)]
 enum HitAction {
@@ -96,15 +112,136 @@ struct Reaction {
     provider_id: String,
     line_index: usize,
     started: Instant,
+    mood: reactions::Mood,
 }
 
 impl Reaction {
+    fn shake_ms(&self) -> u64 {
+        if self.mood == reactions::Mood::Angry {
+            ANGRY_SHAKE_MS
+        } else {
+            SHAKE_MS
+        }
+    }
+
     fn offset(&self) -> (f32, f32) {
-        let progress = (self.started.elapsed().as_secs_f32() * 1000.0 / SHAKE_MS as f32).min(1.0);
+        let progress = (self.started.elapsed().as_secs_f32() * 1000.0 / self.shake_ms() as f32).min(1.0);
         let phase = progress * std::f32::consts::TAU * 3.0;
         let decay = 1.0 - progress;
-        (5.0 * phase.sin() * decay, -3.0 * phase.sin().abs() * decay)
+        let amp = if self.mood == reactions::Mood::Angry { 2.0 } else { 1.0 };
+        (amp * 5.0 * phase.sin() * decay, amp * -3.0 * phase.sin().abs() * decay)
     }
+
+    fn text(&self) -> &'static str {
+        if self.provider_id == APP_KEY {
+            reactions::app_line(self.line_index)
+        } else if self.mood == reactions::Mood::Normal {
+            reactions::line(&self.provider_id, self.line_index)
+        } else {
+            reactions::mood_line(self.mood, self.line_index)
+        }
+    }
+}
+
+/// A logo's slot in flyout DIPs, recorded while painting (window coordinates, scroll applied).
+#[derive(Clone)]
+struct LogoSlot {
+    id: String,
+    x: f32,
+    y: f32,
+    size: f32,
+}
+
+/// A provider card's vertical extent, recorded while painting; celebrations stay inside it.
+#[derive(Clone)]
+struct CardRect {
+    id: String,
+    y: f32,
+    h: f32,
+}
+
+/// A left press on a provider logo that may turn into a drag (physical client pixels).
+struct Press {
+    id: String,
+    x: f32,
+    y: f32,
+}
+
+struct Particle {
+    vx: f32,
+    vy: f32,
+    size: f32,
+    star: bool,
+    color: u8,
+}
+
+/// A 1.2 s celebration over one provider card.
+struct Burst {
+    provider_id: String,
+    started: Instant,
+    particles: Vec<Particle>,
+}
+
+fn next_rand(seed: &mut u64) -> f32 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    ((*seed >> 40) as f32) / ((1u64 << 24) as f32)
+}
+
+fn make_burst(provider_id: &str) -> Burst {
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9E37_79B9, |d| d.as_nanos() as u64)
+        | 1;
+    let count = 12 + (next_rand(&mut seed) * 9.0) as usize;
+    let particles = (0..count)
+        .map(|_| {
+            let angle = next_rand(&mut seed) * std::f32::consts::TAU;
+            let speed = 70.0 + next_rand(&mut seed) * 150.0;
+            Particle {
+                vx: angle.cos() * speed,
+                vy: angle.sin() * speed - 70.0,
+                size: 2.0 + next_rand(&mut seed) * 2.5,
+                star: next_rand(&mut seed) < 0.35,
+                color: (next_rand(&mut seed) * 4.0) as u8,
+            }
+        })
+        .collect();
+    Burst { provider_id: provider_id.to_string(), started: Instant::now(), particles }
+}
+
+/// Registers a click; true when it is the 5th within 2 s (the counter is then reset).
+fn register_click(history: &mut Vec<Instant>, now: Instant) -> bool {
+    let window = Duration::from_millis(COMBO_WINDOW_MS);
+    history.retain(|t| now.saturating_duration_since(*t) <= window);
+    history.push(now);
+    if history.len() >= COMBO_CLICKS {
+        history.clear();
+        true
+    } else {
+        false
+    }
+}
+
+/// Provider ids with a bucket (same short label and group) whose utilization dropped >= 30 points.
+fn detect_resets(old: &[ProviderUsage], new: &[ProviderUsage]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in new {
+        let Some(o) = old.iter().find(|o| o.provider_id == n.provider_id) else { continue };
+        let dropped = n.buckets.iter().filter(|nb| nb.is_available).any(|nb| {
+            o.buckets.iter().any(|ob| {
+                ob.is_available
+                    && ob.short_label == nb.short_label
+                    && ob.group_key == nb.group_key
+                    && ob.utilization_pct - nb.utilization_pct >= 30.0
+            })
+        });
+        if dropped && !out.contains(&n.provider_id) {
+            out.push(n.provider_id.clone());
+        }
+    }
+    out
 }
 
 struct FlyoutState {
@@ -119,6 +256,17 @@ struct FlyoutState {
     copied_provider: Option<String>,
     reaction: Option<Reaction>,
     next_reaction: HashMap<String, usize>,
+    click_history: HashMap<String, Vec<Instant>>,
+    logo_slots: Vec<LogoSlot>,
+    card_rects: Vec<CardRect>,
+    press: Option<Press>,
+    /// Provider whose logo was dragged out and has not landed yet.
+    dragged: Option<String>,
+    landing: Option<(String, Instant)>,
+    hover_logo: Option<String>,
+    logo_scale: HashMap<String, f32>,
+    last_tick: Instant,
+    bursts: Vec<Burst>,
     claude_login_running: bool,
     claude_login_failed: bool,
     redeem_running: HashSet<String>,
@@ -149,6 +297,16 @@ fn state() -> &'static Mutex<FlyoutState> {
             copied_provider: None,
             reaction: None,
             next_reaction: HashMap::new(),
+            click_history: HashMap::new(),
+            logo_slots: Vec::new(),
+            card_rects: Vec::new(),
+            press: None,
+            dragged: None,
+            landing: None,
+            hover_logo: None,
+            logo_scale: HashMap::new(),
+            last_tick: Instant::now(),
+            bursts: Vec::new(),
             claude_login_running: false,
             claude_login_failed: false,
             redeem_running: HashSet::new(),
@@ -209,12 +367,144 @@ pub fn init_flyout(main_hwnd: HWND, settings: &AppSettings) {
     }
 }
 
+fn scale_of(st: &FlyoutState, key: &str) -> f32 {
+    st.logo_scale.get(key).copied().unwrap_or(1.0)
+}
+
+fn draw_logo(c: &Canvas, key: &str, x: f32, y: f32, size: f32, scale: f32) {
+    let s = size * scale;
+    c.draw_icon(key, x - (s - size) / 2.0, y - (s - size) / 2.0, s);
+}
+
+fn draw_star(c: &Canvas, cx: f32, cy: f32, r: f32, color: u32, rot: f32) {
+    let pts: Vec<(f32, f32)> = (0..8)
+        .map(|i| {
+            let a = rot + i as f32 * std::f32::consts::FRAC_PI_4;
+            let rr = if i % 2 == 0 { r } else { r * 0.4 };
+            (cx + a.cos() * rr, cy + a.sin() * rr)
+        })
+        .collect();
+    c.fill_polygon(&pts, color);
+}
+
+fn draw_bubble(c: &Canvas, th: &ThemeColors, w: f32, line: &str, bubble_y: f32) {
+    let bubble_w = (c.measure_text_width(line, 12.0, true) + 28.0).min(w - 32.0);
+    let bubble_h = 28.0;
+    c.fill_round_rect(16.0, bubble_y, bubble_w, bubble_h, 7.0, th.surface_hover);
+    c.stroke_round_rect(16.0, bubble_y, bubble_w, bubble_h, 7.0, th.accent, 1.0);
+    c.draw_text(line, 30.0, bubble_y, bubble_w - 28.0, bubble_h, 12.0, true, th.text, Align::Left);
+}
+
+/// Starts a celebration over `provider_id`'s card, but only while the flyout is showing.
+fn start_burst(st: &mut FlyoutState, provider_id: &str) {
+    let visible = is_valid_hwnd(st.hwnd as HWND) && unsafe { IsWindowVisible(st.hwnd as HWND) } != 0;
+    if visible {
+        st.bursts.retain(|b| b.provider_id != provider_id);
+        st.bursts.push(make_burst(provider_id));
+    }
+}
+
+/// Runs the single ~16 ms animation timer; it stops itself in `anim_tick` once nothing moves.
+unsafe fn ensure_anim_timer(hwnd: HWND) {
+    if IsWindowVisible(hwnd) != 0 {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        st.last_tick = Instant::now();
+        drop(st);
+        SetTimer(hwnd, TIMER_ANIM, ANIM_TICK_MS, None);
+    }
+}
+
+/// Advances hover easing and expires finished animations. Returns true while any is running.
+fn anim_tick(st: &mut FlyoutState) -> bool {
+    let now = Instant::now();
+    let dt = now.duration_since(st.last_tick).as_secs_f32() * 1000.0;
+    st.last_tick = now;
+    let step = (HOVER_SCALE - 1.0) * dt.min(50.0) / HOVER_EASE_MS;
+    let hovered = st.hover_logo.clone();
+    if let Some(h) = &hovered {
+        st.logo_scale.entry(h.clone()).or_insert(1.0);
+    }
+    let mut active = false;
+    st.logo_scale.retain(|k, v| {
+        let target = if hovered.as_deref() == Some(k.as_str()) { HOVER_SCALE } else { 1.0 };
+        if *v < target {
+            *v = (*v + step).min(target);
+        } else if *v > target {
+            *v = (*v - step).max(target);
+        }
+        if (*v - target).abs() > 1e-4 {
+            active = true;
+            true
+        } else {
+            target > 1.0
+        }
+    });
+    st.bursts.retain(|b| b.started.elapsed() < Duration::from_millis(BURST_MS));
+    if !st.bursts.is_empty() {
+        active = true;
+    }
+    if st.landing.as_ref().is_some_and(|(_, t)| t.elapsed() >= Duration::from_millis(LANDING_MS)) {
+        st.landing = None;
+    }
+    if st.landing.is_some() {
+        active = true;
+    }
+    if st.reaction.as_ref().is_some_and(|r| {
+        r.provider_id == APP_KEY && r.started.elapsed() < Duration::from_millis(APP_ANIM_MS)
+    }) {
+        active = true;
+    }
+    active
+}
+
+unsafe fn fire_reaction(hwnd: HWND, pid: String) {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let combo = register_click(st.click_history.entry(pid.clone()).or_default(), now);
+    let mood = if combo {
+        reactions::Mood::Angry
+    } else {
+        st.results
+            .iter()
+            .find(|p| p.provider_id == pid)
+            .map_or(reactions::Mood::Normal, reactions::mood_for)
+    };
+    let next = st.next_reaction.entry(pid.clone()).or_default();
+    let line_index = *next;
+    *next = (line_index + 1) % reactions::COUNT;
+    st.reaction = Some(Reaction { provider_id: pid, line_index, started: now, mood });
+    drop(st);
+    SetTimer(hwnd, TIMER_REACTION, 16, None);
+    InvalidateRect(hwnd, ptr::null(), 0);
+}
+
+unsafe fn fire_app_reaction(hwnd: HWND) {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    let next = st.next_reaction.entry(APP_KEY.to_string()).or_default();
+    let line_index = *next;
+    *next = (line_index + 1) % reactions::COUNT;
+    st.reaction = Some(Reaction {
+        provider_id: APP_KEY.to_string(),
+        line_index,
+        started: Instant::now(),
+        mood: reactions::Mood::Normal,
+    });
+    drop(st);
+    SetTimer(hwnd, TIMER_REACTION, 16, None);
+    ensure_anim_timer(hwnd);
+    InvalidateRect(hwnd, ptr::null(), 0);
+}
+
 pub fn update_data(settings: &AppSettings, results: &[ProviderUsage], is_refreshing: bool) {
-    let hwnd = {
+    let (hwnd, celebrate) = {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
         let theme_changed = st.settings.theme_mode != settings.theme_mode;
         st.settings = settings.clone();
+        let resets = detect_resets(&st.results, results);
         st.results = results.to_vec();
+        for id in &resets {
+            start_burst(&mut st, id);
+        }
         if results.iter().any(|p| p.provider_id == "claude" && p.status_code == "live") {
             st.claude_login_failed = false;
         }
@@ -233,7 +523,7 @@ pub fn update_data(settings: &AppSettings, results: &[ProviderUsage], is_refresh
             let th = ThemeColors::for_mode(&settings.theme_mode);
             apply_win11_rounded_corners(h, th.border_ref);
         }
-        h
+        (h, !st.bursts.is_empty())
     };
     if is_valid_hwnd(hwnd) {
         unsafe {
@@ -245,6 +535,9 @@ pub fn update_data(settings: &AppSettings, results: &[ProviderUsage], is_refresh
             if IsWindowVisible(hwnd) != 0 {
                 resize_to_fit(hwnd, false);
                 InvalidateRect(hwnd, ptr::null(), 0);
+                if celebrate {
+                    ensure_anim_timer(hwnd);
+                }
             }
         }
     }
@@ -658,7 +951,9 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
             let body_bottom = h - FOOTER_H;
             let mut y = body_top + 10.0 - st.scroll_y;
             let mut reaction_bubble = None;
-
+            let flying = sprite::flying_provider();
+            let mut logo_slots: Vec<LogoSlot> = Vec::new();
+            let mut card_rects: Vec<CardRect> = Vec::new();
             if st.results.is_empty() {
                 c.draw_text(
                     i18n::pick("Loading usage data...", "Kullanım verileri yükleniyor..."),
@@ -688,6 +983,7 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
 
                     // The provider reacts on click. Its chevron controls the details.
                     let hdr_y = y;
+                    let card_top = y;
                     let hdr_h = 30.0;
                     if hdr_y + hdr_h >= body_top && hdr_y <= body_bottom {
                         let hit_i = hits.len();
@@ -719,12 +1015,40 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                                 && r.started.elapsed() < Duration::from_millis(REACTION_MS)
                         }) {
                             offset = reaction.offset();
-                            reaction_bubble = Some((
-                                reactions::line(&p.provider_id, reaction.line_index),
-                                hdr_y,
-                            ));
+                            reaction_bubble = Some((reaction.text(), hdr_y));
                         }
-                        c.draw_icon(&p.provider_id, 16.0 + offset.0, hdr_y + 5.0 + offset.1, 20.0);
+                        let slot_y = hdr_y + 5.0;
+                        if slot_y + 10.0 >= body_top && slot_y + 10.0 <= body_bottom {
+                            logo_slots.push(LogoSlot {
+                                id: p.provider_id.clone(),
+                                x: 16.0,
+                                y: slot_y,
+                                size: 20.0,
+                            });
+                        }
+                        let mut bounce = 0.0;
+                        if let Some((lid, t0)) = st.landing.as_ref() {
+                            let t = t0.elapsed().as_secs_f32() * 1000.0 / LANDING_MS as f32;
+                            if *lid == p.provider_id && t < 1.0 {
+                                bounce = -7.0 * (t * std::f32::consts::PI * 3.0).sin().abs() * (1.0 - t);
+                            }
+                        }
+                        if flying.as_deref() == Some(p.provider_id.as_str()) {
+                            // The logo is out flying: leave a faint dashed slot behind.
+                            let (dcx, dcy) = (26.0, slot_y + 10.0);
+                            for i in 0..12 {
+                                c.draw_arc(dcx, dcy, 10.0, i as f32 * 30.0, 16.0, with_alpha(th.muted, 110), 1.3);
+                            }
+                        } else {
+                            draw_logo(
+                                c,
+                                &p.provider_id,
+                                16.0 + offset.0,
+                                slot_y + offset.1 + bounce,
+                                20.0,
+                                scale_of(&st, &p.provider_id),
+                            );
+                        }
                         c.draw_text(
                             &p.provider_name,
                             43.0,
@@ -1395,6 +1719,35 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                         }
                         y += DRAWER_ACTION_ROW_H;
                     }
+                    card_rects.push(CardRect {
+                        id: p.provider_id.clone(),
+                        y: card_top,
+                        h: (y - card_top).max(30.0),
+                    });
+                }
+
+                // Celebration bursts stay inside their card.
+                for b in &st.bursts {
+                    let Some(card) = card_rects.iter().find(|r| r.id == b.provider_id) else { continue };
+                    let t = b.started.elapsed().as_secs_f32();
+                    let fade = (1.0 - t / (BURST_MS as f32 / 1000.0)).clamp(0.0, 1.0);
+                    let (ox, oy) = (w / 2.0, card.y + card.h * 0.4);
+                    let palette = [th.accent, th.amber, th.green, th.text];
+                    let top = card.y.max(body_top);
+                    let bottom = (card.y + card.h).min(body_bottom);
+                    for (i, pt) in b.particles.iter().enumerate() {
+                        let px = ox + pt.vx * t;
+                        let py = oy + pt.vy * t + 0.5 * BURST_GRAVITY * t * t;
+                        if py < top || py > bottom || px < 6.0 || px > w - 6.0 {
+                            continue;
+                        }
+                        let col = with_alpha(palette[(pt.color % 4) as usize], (255.0 * fade) as u8);
+                        if pt.star {
+                            draw_star(c, px, py, pt.size + 1.5, col, t * 5.0 + i as f32);
+                        } else {
+                            c.fill_circle(px, py, pt.size, col);
+                        }
+                    }
                 }
             }
 
@@ -1422,7 +1775,27 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                 c.fill_rect(bx, HEADER_H - 2.0, bar_w, 2.0, th.accent);
             }
 
-            c.draw_icon("app", 16.0, 12.0, 22.0);
+            let app_reaction = st.reaction.as_ref().filter(|r| {
+                r.provider_id == APP_KEY && r.started.elapsed() < Duration::from_millis(REACTION_MS)
+            });
+            let app_text = app_reaction.map(|r| r.text());
+            let app_p = app_reaction
+                .map(|r| r.started.elapsed().as_secs_f32() * 1000.0 / APP_ANIM_MS as f32)
+                .filter(|p| *p < 1.0);
+            let (acx, acy) = (27.0, 23.0);
+            let glow = app_p.map_or(0.0, |p| (p * std::f32::consts::PI).sin());
+            if app_p.is_some() {
+                c.fill_circle(acx, acy, 13.0 + 4.0 * glow, with_alpha(th.accent, (70.0 * glow) as u8));
+            }
+            draw_logo(c, "app", 16.0, 12.0, 22.0, scale_of(&st, APP_KEY));
+            if let Some(p) = app_p {
+                let f = if p < 0.5 { p * 2.0 } else { (1.0 - p) * 2.0 };
+                if f > 0.01 {
+                    c.draw_arc(acx, acy, 15.5, -90.0, 359.0 * f, th.accent, 2.0);
+                }
+                draw_star(c, acx + 12.0, acy - 12.0, 2.0 + 4.0 * glow, th.amber, p * 3.0);
+            }
+            logo_slots.push(LogoSlot { id: APP_KEY.to_string(), x: 16.0, y: 12.0, size: 22.0 });
             c.draw_text(
                 "AI Usage",
                 44.0,
@@ -1581,6 +1954,11 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                 action: HitAction::Quit,
             });
 
+            if let Some(line) = app_text {
+                draw_bubble(c, &th, w, line, HEADER_H + 4.0);
+            }
+            st.logo_slots = logo_slots;
+            st.card_rects = card_rects;
             st.hitboxes = hits;
 }
 
@@ -1607,11 +1985,44 @@ unsafe extern "system" fn flyout_wnd_proc(
         }
         WM_SHOWWINDOW if wparam == 0 => {
             KillTimer(hwnd, TIMER_REACTION);
-            state().lock().unwrap_or_else(|e| e.into_inner()).reaction = None;
+            KillTimer(hwnd, TIMER_ANIM);
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            st.reaction = None;
+            st.bursts.clear();
+            st.landing = None;
+            st.press = None;
+            st.hover_logo = None;
+            st.logo_scale.clear();
+            drop(st);
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        sprite::WM_SPRITE_LANDED => {
+            {
+                let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(id) = st.dragged.take() {
+                    st.landing = Some((id, Instant::now()));
+                }
+            }
+            ensure_anim_timer(hwnd);
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
+        WM_CAPTURECHANGED => {
+            state().lock().unwrap_or_else(|e| e.into_inner()).press = None;
+            0
+        }
+        WM_LBUTTONUP => {
+            let press = state().lock().unwrap_or_else(|e| e.into_inner()).press.take();
+            if let Some(press) = press {
+                ReleaseCapture();
+                // Released without dragging: it was a plain click.
+                fire_reaction(hwnd, press.id);
+            }
+            0
         }
         WM_REDEEM_DONE => {
             let main_hwnd = state().lock().unwrap_or_else(|e| e.into_inner()).main_hwnd as HWND;
+            ensure_anim_timer(hwnd);
             // The forced fetch left a fresh result in the rate guard; the app-wide refresh picks it up.
             PostMessageW(main_hwnd, WM_APP_ACTION, ACT_RECHECK_AUTH, 0);
             SetTimer(hwnd, TIMER_REDEEM_MSG, (REDEEM_MSG_SECS * 1000) as u32, None);
@@ -1635,7 +2046,7 @@ unsafe extern "system" fn flyout_wnd_proc(
             let low = (wparam & 0xFFFF) as u32;
             if low == WA_INACTIVE {
                 let st = state().lock().unwrap_or_else(|e| e.into_inner());
-                let keep = st.pinned || st.modal_open;
+                let keep = st.pinned || st.modal_open || sprite::flying_provider().is_some();
                 drop(st);
                 if !keep {
                     ShowWindow(hwnd, SW_HIDE);
@@ -1652,11 +2063,13 @@ unsafe extern "system" fn flyout_wnd_proc(
         WM_MOUSELEAVE => {
             let changed = {
                 let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-                let ch = st.hover_idx.is_some();
+                let ch = st.hover_idx.is_some() || st.hover_logo.is_some();
                 st.hover_idx = None;
+                st.hover_logo = None;
                 ch
             };
             if changed {
+                ensure_anim_timer(hwnd);
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
@@ -1671,30 +2084,97 @@ unsafe extern "system" fn flyout_wnd_proc(
             TrackMouseEvent(&mut tme);
 
             let scale = dpi_scale(hwnd);
-            let x = (lparam & 0xFFFF) as i16 as f32 / scale;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as f32 / scale;
-            let (changed, is_btn) = {
+            let (raw_x, raw_y) = ((lparam & 0xFFFF) as i16 as f32, ((lparam >> 16) & 0xFFFF) as i16 as f32);
+            let x = raw_x / scale;
+            let y = raw_y / scale;
+
+            // A held press on a provider logo turns into a drag after 6 px.
+            let drag = {
+                let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                match st.press.as_ref() {
+                    Some(_) if wparam & MK_LBUTTON == 0 => {
+                        st.press = None;
+                        None
+                    }
+                    Some(p) if (raw_x - p.x).hypot(raw_y - p.y) > DRAG_THRESHOLD_PX => {
+                        let id = p.id.clone();
+                        st.press = None;
+                        st.logo_slots.iter().find(|s| s.id == id).cloned()
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(slot) = drag {
+                let mut origin = POINT { x: (slot.x * scale).round() as i32, y: (slot.y * scale).round() as i32 };
+                ClientToScreen(hwnd, &mut origin);
+                let mut cursor = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut cursor);
+                let (parachute, jetpack) = reactions::flight_lines(&slot.id);
+                let home = SpriteHome { x: origin.x, y: origin.y, size: (slot.size * scale).round() as i32 };
+                let lines = FlightLines { parachute: parachute.to_string(), jetpack: jetpack.to_string() };
+                if sprite::begin_drag(hwnd, &slot.id, &slot.id, (cursor.x, cursor.y), home, lines) {
+                    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                    st.dragged = Some(slot.id.clone());
+                    st.hover_logo = None;
+                    drop(st);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                } else {
+                    ReleaseCapture();
+                }
+                return 0;
+            }
+
+            let (changed, is_btn, hover_changed) = {
                 let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
                 let hit = hit_test(&st.hitboxes, x, y);
-                let is_b = hit
-                    .and_then(|i| st.hitboxes.get(i))
-                    .map(|hb| !matches!(hb.action, HitAction::DragHeader))
-                    .unwrap_or(false);
+                let logo = st
+                    .logo_slots
+                    .iter()
+                    .find(|s| x >= s.x && x <= s.x + s.size && y >= s.y && y <= s.y + s.size)
+                    .map(|s| s.id.clone());
+                let is_b = logo.is_some()
+                    || hit
+                        .and_then(|i| st.hitboxes.get(i))
+                        .map(|hb| !matches!(hb.action, HitAction::DragHeader))
+                        .unwrap_or(false);
                 let ch = st.hover_idx != hit;
                 st.hover_idx = hit;
-                (ch, is_b)
+                let hov_ch = st.hover_logo != logo;
+                st.hover_logo = logo;
+                (ch, is_b, hov_ch)
             };
             let cur = LoadCursorW(ptr::null_mut(), if is_btn { IDC_HAND } else { IDC_ARROW });
             SetCursor(cur);
-            if changed {
+            if hover_changed {
+                ensure_anim_timer(hwnd);
+            }
+            if changed || hover_changed {
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }
         WM_LBUTTONDOWN => {
             let scale = dpi_scale(hwnd);
-            let x = (lparam & 0xFFFF) as i16 as f32 / scale;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as f32 / scale;
+            let (raw_x, raw_y) = ((lparam & 0xFFFF) as i16 as f32, ((lparam >> 16) & 0xFFFF) as i16 as f32);
+            let x = raw_x / scale;
+            let y = raw_y / scale;
+            // Logos: the app logo animates; a provider logo waits to see whether it is a click or a drag.
+            let logo = {
+                let st = state().lock().unwrap_or_else(|e| e.into_inner());
+                st.logo_slots
+                    .iter()
+                    .find(|s| x >= s.x && x <= s.x + s.size && y >= s.y && y <= s.y + s.size)
+                    .map(|s| s.id.clone())
+            };
+            if let Some(id) = logo {
+                if id == APP_KEY {
+                    fire_app_reaction(hwnd);
+                } else if sprite::flying_provider().as_deref() != Some(id.as_str()) {
+                    state().lock().unwrap_or_else(|e| e.into_inner()).press = Some(Press { id, x: raw_x, y: raw_y });
+                    SetCapture(hwnd);
+                }
+                return 0;
+            }
             let (action, main_hwnd, pinned) = {
                 let st = state().lock().unwrap_or_else(|e| e.into_inner());
                 let act = hit_test(&st.hitboxes, x, y).map(|i| st.hitboxes[i].action.clone());
@@ -1736,18 +2216,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                         PostMessageW(main_hwnd, WM_APP_ACTION, ACT_QUIT, 0);
                     }
                     HitAction::React(pid) => {
-                        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-                        let next = st.next_reaction.entry(pid.clone()).or_default();
-                        let line_index = *next;
-                        *next = (line_index + 1) % reactions::COUNT;
-                        st.reaction = Some(Reaction {
-                            provider_id: pid,
-                            line_index,
-                            started: Instant::now(),
-                        });
-                        drop(st);
-                        SetTimer(hwnd, TIMER_REACTION, 16, None);
-                        InvalidateRect(hwnd, ptr::null(), 0);
+                        fire_reaction(hwnd, pid);
                     }
                     HitAction::ClaudeLogin => {
                         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
@@ -1807,6 +2276,9 @@ unsafe extern "system" fn flyout_wnd_proc(
                             let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
                             st.redeem_running.remove(&pid);
                             st.redeem_message = Some((pid.clone(), outcome.message(), Instant::now()));
+                            if outcome == RedeemOutcome::Reset {
+                                start_burst(&mut st, &pid);
+                            }
                             if let Some(slot) = st.results.iter_mut().find(|p| p.provider_id == pid) {
                                 *slot = fresh;
                             }
@@ -1889,17 +2361,101 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let elapsed = st.reaction.as_ref().map_or(REACTION_MS, |r| {
                     r.started.elapsed().as_millis().min(REACTION_MS as u128) as u64
                 });
+                let shake_ms = st.reaction.as_ref().map_or(SHAKE_MS, |r| r.shake_ms());
                 if elapsed == REACTION_MS {
                     KillTimer(hwnd, TIMER_REACTION);
                     st.reaction = None;
-                } else if elapsed >= SHAKE_MS {
+                } else if elapsed >= shake_ms {
                     SetTimer(hwnd, TIMER_REACTION, (REACTION_MS - elapsed) as u32, None);
                 }
                 drop(st);
+                InvalidateRect(hwnd, ptr::null(), 0);
+            } else if wparam == TIMER_ANIM {
+                let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                let active = anim_tick(&mut st);
+                drop(st);
+                if !active {
+                    KillTimer(hwnd, TIMER_ANIM);
+                }
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::UsageBucket;
+
+    fn provider(id: &str, buckets: &[(&str, f64)]) -> ProviderUsage {
+        ProviderUsage {
+            provider_id: id.into(),
+            buckets: buckets
+                .iter()
+                .map(|(label, util)| UsageBucket {
+                    group_key: "g".into(),
+                    short_label: (*label).into(),
+                    title: String::new(),
+                    utilization_pct: *util,
+                    resets_at_utc: None,
+                    window_total_hours: 5.0,
+                    detail_text: None,
+                    is_available: true,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fifth_click_within_two_seconds_is_a_combo() {
+        let t0 = Instant::now();
+        let mut h = Vec::new();
+        for i in 0..4 {
+            assert!(!register_click(&mut h, t0 + Duration::from_millis(i * 400)));
+        }
+        assert!(register_click(&mut h, t0 + Duration::from_millis(1600)));
+        assert!(h.is_empty());
+        // The counter restarted.
+        assert!(!register_click(&mut h, t0 + Duration::from_millis(1700)));
+    }
+
+    #[test]
+    fn slow_clicks_never_combo() {
+        let t0 = Instant::now();
+        let mut h = Vec::new();
+        for i in 0..10 {
+            assert!(!register_click(&mut h, t0 + Duration::from_millis(i * 600)));
+        }
+    }
+
+    #[test]
+    fn detects_resets_of_30_points_or_more() {
+        let old = vec![provider("claude", &[("5h", 80.0), ("7d", 40.0)]), provider("codex", &[("5h", 50.0)])];
+        let new = vec![provider("claude", &[("5h", 2.0), ("7d", 41.0)]), provider("codex", &[("5h", 19.0)])];
+        assert_eq!(detect_resets(&old, &new), vec!["claude".to_string(), "codex".to_string()]);
+    }
+
+    #[test]
+    fn ignores_small_drops_growth_and_unmatched_buckets() {
+        let old = vec![provider("claude", &[("5h", 80.0)]), provider("gemini", &[("5h", 90.0)])];
+        let new = vec![
+            provider("claude", &[("5h", 51.0)]),
+            provider("gemini", &[("other", 0.0)]),
+            provider("cursor", &[("5h", 0.0)]),
+        ];
+        assert!(detect_resets(&old, &new).is_empty());
+        assert!(detect_resets(&[], &new).is_empty());
+    }
+
+    #[test]
+    fn burst_has_12_to_20_particles() {
+        for _ in 0..20 {
+            let n = make_burst("claude").particles.len();
+            assert!((12..=20).contains(&n), "{n}");
+        }
     }
 }

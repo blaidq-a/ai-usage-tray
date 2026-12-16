@@ -457,10 +457,44 @@ fn anim_tick(st: &mut FlyoutState) -> bool {
     active
 }
 
+/// About one plain click in six sends the logo on a jetpack joyride instead of a shake.
+const JOYRIDE_ONE_IN: u64 = 6;
+
+fn roll_joyride() -> bool {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    h.finish() % JOYRIDE_ONE_IN == 0
+}
+
+/// The logo slot of `id` in screen pixels, where a sprite starts and lands.
+unsafe fn slot_home(hwnd: HWND, slot: &LogoSlot) -> SpriteHome {
+    let scale = dpi_scale(hwnd);
+    let mut origin = POINT { x: (slot.x * scale).round() as i32, y: (slot.y * scale).round() as i32 };
+    ClientToScreen(hwnd, &mut origin);
+    SpriteHome { x: origin.x, y: origin.y, size: (slot.size * scale).round() as i32 }
+}
+
 unsafe fn fire_reaction(hwnd: HWND, pid: String) {
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let combo = register_click(st.click_history.entry(pid.clone()).or_default(), now);
+    if !combo && roll_joyride() && sprite::flying_provider().is_none() {
+        if let Some(slot) = st.logo_slots.iter().find(|s| s.id == pid).cloned() {
+            drop(st);
+            let (parachute, jetpack) = reactions::flight_lines(&pid);
+            let lines = FlightLines { parachute: parachute.to_string(), jetpack: jetpack.to_string() };
+            if sprite::joyride(hwnd, &pid, &pid, slot_home(hwnd, &slot), lines) {
+                let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                st.dragged = Some(pid);
+                st.hover_logo = None;
+                drop(st);
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return;
+            }
+            st = state().lock().unwrap_or_else(|e| e.into_inner());
+        }
+    }
     let mood = if combo {
         reactions::Mood::Angry
     } else {
@@ -2115,12 +2149,10 @@ unsafe extern "system" fn flyout_wnd_proc(
                 }
             };
             if let Some(slot) = drag {
-                let mut origin = POINT { x: (slot.x * scale).round() as i32, y: (slot.y * scale).round() as i32 };
-                ClientToScreen(hwnd, &mut origin);
                 let mut cursor = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut cursor);
                 let (parachute, jetpack) = reactions::flight_lines(&slot.id);
-                let home = SpriteHome { x: origin.x, y: origin.y, size: (slot.size * scale).round() as i32 };
+                let home = slot_home(hwnd, &slot);
                 let lines = FlightLines { parachute: parachute.to_string(), jetpack: jetpack.to_string() };
                 if sprite::begin_drag(hwnd, &slot.id, &slot.id, (cursor.x, cursor.y), home, lines) {
                     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());

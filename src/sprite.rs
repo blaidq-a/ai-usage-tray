@@ -62,6 +62,26 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 enum FlightMode {
     Parachute,
     Jetpack,
+    /// Unprompted joyride from the slot and back (a click sometimes sets one off).
+    Joyride,
+}
+
+pub const JOYRIDE_SECS: f32 = 2.6;
+
+/// Joyride path: up and out to one side, a loop-the-loop at the top, then home. Exactly `home`
+/// at t = 0 and t = 1. `swing` is +1 or -1 (which side), `size` the logo edge in pixels.
+fn joyride_pos(home: (f32, f32), size: f32, swing: f32, t: f32) -> (f32, f32) {
+    use std::f32::consts::PI;
+    let t = t.clamp(0.0, 1.0);
+    let e = t * t * (3.0 - 2.0 * t);
+    let arc = (PI * e).sin();
+    // A full loop around the top of the arc, faded in and out with `arc`.
+    let loop_r = 1.4 * size * arc * arc;
+    let a = 2.0 * PI * e * 2.0;
+    (
+        home.0 + swing * 5.0 * size * (2.0 * PI * e).sin() + loop_r * a.sin(),
+        home.1 - 6.0 * size * arc - loop_r * (1.0 - a.cos()),
+    )
 }
 
 /// Parachute when the logo was released above its slot (its bottom edge is not below the
@@ -80,6 +100,7 @@ fn flight_duration(mode: FlightMode, dist: f32) -> f32 {
     match mode {
         FlightMode::Parachute => 1.6 + 0.8 * k,
         FlightMode::Jetpack => 0.9 + 0.5 * k,
+        FlightMode::Joyride => JOYRIDE_SECS,
     }
 }
 
@@ -100,6 +121,7 @@ fn flight_pos(mode: FlightMode, from: (f32, f32), to: (f32, f32), t: f32) -> (f3
                 from.1 * (1.0 - ey) + to.1 * ey,
             )
         }
+        FlightMode::Joyride => to,
         FlightMode::Jetpack => {
             let e = t * t * (3.0 - 2.0 * t);
             let dx = to.0 - from.0;
@@ -209,6 +231,8 @@ struct Sprite {
     tilt: f32,
     phase: Phase,
     mode: FlightMode,
+    /// Joyride side, +1 or -1.
+    swing: f32,
     from: (f32, f32),
     to: (f32, f32),
     dur: f32,
@@ -415,7 +439,7 @@ fn render(st: &mut Sprite) {
                 cv.reset_transform();
                 draw_bubble(cv, &st.text, &lay, cx, 1.7 * s);
             }
-            FlightMode::Jetpack => {
+            FlightMode::Jetpack | FlightMode::Joyride => {
                 let speed = (st.vel.0 * st.vel.0 + st.vel.1 * st.vel.1).sqrt();
                 let dir = if speed > 0.05 {
                     (-st.vel.0 / speed, -st.vel.1 / speed)
@@ -502,7 +526,7 @@ fn start_return(st: &mut Sprite) {
     st.dur = flight_duration(st.mode, (dx * dx + dy * dy).sqrt());
     st.text = match st.mode {
         FlightMode::Parachute => st.lines.parachute.clone(),
-        FlightMode::Jetpack => st.lines.jetpack.clone(),
+        FlightMode::Jetpack | FlightMode::Joyride => st.lines.jetpack.clone(),
     };
     st.t0 = Instant::now();
     st.t = 0.0;
@@ -551,7 +575,11 @@ fn tick(hwnd: isize) {
             }
             Phase::Flying => {
                 let t = (st.t0.elapsed().as_secs_f32() / st.dur).clamp(0.0, 1.0);
-                let np = flight_pos(st.mode, st.from, st.to, t);
+                let np = if st.mode == FlightMode::Joyride {
+                    joyride_pos(st.to, st.home.size as f32, st.swing, t)
+                } else {
+                    flight_pos(st.mode, st.from, st.to, t)
+                };
                 let v = (np.0 - st.pos.0, np.1 - st.pos.1);
                 st.vel = (st.vel.0 * 0.6 + v.0 * 0.4, st.vel.1 * 0.6 + v.1 * 0.4);
                 st.pos = np;
@@ -678,6 +706,7 @@ unsafe fn create(
     grab: (i32, i32),
     home: SpriteHome,
     lines: FlightLines,
+    joyride: bool,
 ) -> bool {
     let _ = provider_id;
     if gfx::icon_bitmap(icon).is_null() || home.size <= 0 {
@@ -726,6 +755,7 @@ unsafe fn create(
         tilt: 0.0,
         phase: Phase::Dragging,
         mode: FlightMode::Jetpack,
+        swing: if seed & 2 == 0 { 1.0 } else { -1.0 },
         from: (0.0, 0.0),
         to: (0.0, 0.0),
         dur: 1.0,
@@ -786,11 +816,24 @@ unsafe fn create(
         return false;
     }
     st.hwnd = hwnd as isize;
+    if joyride {
+        let home_pt = (home.x as f32, home.y as f32);
+        st.pos = home_pt;
+        st.from = home_pt;
+        st.to = home_pt;
+        st.mode = FlightMode::Joyride;
+        st.dur = JOYRIDE_SECS;
+        st.text = st.lines.jetpack.clone();
+        st.t0 = Instant::now();
+        st.phase = Phase::Flying;
+    }
     render(&mut st);
     *lock_sprite() = Some(st);
 
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    SetCapture(hwnd);
+    if !joyride {
+        SetCapture(hwnd);
+    }
     SetTimer(hwnd, TIMER_ID, FRAME_MS, None);
     start_vsync(hwnd as isize);
     true
@@ -810,7 +853,27 @@ pub fn begin_drag(owner: HWND, provider_id: &str, icon: &str, grab: (i32, i32), 
         }
         *f = Some(provider_id.to_string());
     }
-    let ok = unsafe { create(owner, provider_id, icon, grab, home, lines) };
+    let ok = unsafe { create(owner, provider_id, icon, grab, home, lines, false) };
+    if !ok {
+        *lock_flying() = None;
+    }
+    ok
+}
+
+/// Sends the logo on a short jetpack joyride from its slot and back, without a drag. Same
+/// landing contract as `begin_drag` (`WM_SPRITE_LANDED`); false when one is already out.
+pub fn joyride(owner: HWND, provider_id: &str, icon: &str, home: SpriteHome, lines: FlightLines) -> bool {
+    if crate::providers::is_fullscreen_game_active() {
+        return false;
+    }
+    {
+        let mut f = lock_flying();
+        if f.is_some() {
+            return false;
+        }
+        *f = Some(provider_id.to_string());
+    }
+    let ok = unsafe { create(owner, provider_id, icon, (home.x, home.y), home, lines, true) };
     if !ok {
         *lock_flying() = None;
     }
@@ -836,6 +899,21 @@ mod tests {
         assert_eq!(choose_mode(369, 32, 400), FlightMode::Jetpack);
         assert_eq!(choose_mode(400, 32, 400), FlightMode::Jetpack);
         assert_eq!(choose_mode(900, 32, 400), FlightMode::Jetpack);
+    }
+
+    #[test]
+    fn joyride_leaves_and_returns_exactly() {
+        let home = (500.0, 600.0);
+        assert_eq!(joyride_pos(home, 24.0, 1.0, 0.0), home);
+        let end = joyride_pos(home, 24.0, -1.0, 1.0);
+        assert!((end.0 - home.0).abs() < 0.01 && (end.1 - home.1).abs() < 0.01, "{end:?}");
+        let mid = joyride_pos(home, 24.0, 1.0, 0.5);
+        assert!(mid.1 < home.1 - 100.0, "goes up: {mid:?}");
+        // Always above the slot: it never dives into the panel.
+        for i in 0..=100 {
+            let p = joyride_pos(home, 24.0, 1.0, i as f32 / 100.0);
+            assert!(p.1 <= home.1 + 0.01, "below slot at {i}: {p:?}");
+        }
     }
 
     #[test]

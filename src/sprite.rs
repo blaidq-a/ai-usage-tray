@@ -68,10 +68,10 @@ enum FlightMode {
 
 pub const JOYRIDE_SECS: f32 = 2.6;
 /// Waypoint joyrides travel at about this many pixels per second.
-const JOYRIDE_SPEED: f32 = 900.0;
+const JOYRIDE_SPEED: f32 = 1500.0;
 
-/// Point on a Catmull-Rom curve through `pts` at `t` (eased); exactly the first point at 0 and
-/// the last at 1.
+/// Point on a Catmull-Rom curve through `pts` at `t`, moving at even speed along the way
+/// (eased only at the very start and end). Exactly the first point at 0 and the last at 1.
 fn waypoint_pos(pts: &[(f32, f32)], t: f32) -> (f32, f32) {
     let n = pts.len();
     if n == 0 {
@@ -84,10 +84,28 @@ fn waypoint_pos(pts: &[(f32, f32)], t: f32) -> (f32, f32) {
     if t >= 1.0 {
         return pts[n - 1];
     }
-    let e = t * t * (3.0 - 2.0 * t);
-    let f = e * (n - 1) as f32;
-    let i = (f.floor() as usize).min(n - 2);
-    let u = f - i as f32;
+    // Gentle take-off and landing, constant cruise in between.
+    let ramp = 0.06;
+    let e = if t < ramp {
+        t * t / (2.0 * ramp * (1.0 - ramp))
+    } else if t > 1.0 - ramp {
+        1.0 - (1.0 - t) * (1.0 - t) / (2.0 * ramp * (1.0 - ramp))
+    } else {
+        (t - ramp / 2.0) / (1.0 - ramp)
+    };
+    let seg: Vec<f32> = pts.windows(2).map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt()).collect();
+    let total: f32 = seg.iter().sum();
+    let (i, u) = if total <= 0.0 {
+        (0, e)
+    } else {
+        let mut d = e * total;
+        let mut i = 0;
+        while i < seg.len() - 1 && d > seg[i] {
+            d -= seg[i];
+            i += 1;
+        }
+        (i, if seg[i] > 0.0 { (d / seg[i]).clamp(0.0, 1.0) } else { 0.0 })
+    };
     let p = |k: isize| pts[k.clamp(0, n as isize - 1) as usize];
     let (p0, p1, p2, p3) = (p(i as isize - 1), p(i as isize), p(i as isize + 1), p(i as isize + 2));
     let cr = |a: f32, b: f32, c: f32, d: f32| {
@@ -100,65 +118,64 @@ fn path_len(pts: &[(f32, f32)]) -> f32 {
     pts.windows(2).map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt()).sum()
 }
 
-/// Joyride routes besides the loop-the-loop.
+/// How the logo sweeps one screen during a grand tour.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Route {
-    Loop,
+enum Sweep {
+    /// Around all four edges.
+    Border,
+    /// Big zigzag from top to bottom.
     Zigzag,
-    ScreenEdge,
-    OtherMonitor,
+    /// Corner to corner, both diagonals.
+    Cross,
 }
 
-/// Waypoints for `route` starting and ending at `home`. `screens` are monitor work areas
-/// (left, top, right, bottom); the first one containing `home` is "here". Empty for `Loop`.
-fn route_points(route: Route, home: (f32, f32), size: f32, swing: f32, screens: &[(f32, f32, f32, f32)]) -> Vec<(f32, f32)> {
-    let here = screens
-        .iter()
-        .copied()
-        .find(|r| home.0 >= r.0 && home.0 < r.2 && home.1 >= r.1 && home.1 < r.3)
-        .unwrap_or((home.0 - 800.0, home.1 - 600.0, home.0 + 800.0, home.1 + 200.0));
-    let clamp = |p: (f32, f32), r: (f32, f32, f32, f32)| {
-        (p.0.clamp(r.0 + size, (r.2 - 2.0 * size).max(r.0 + size)), p.1.clamp(r.1 + 2.0 * size, (r.3 - size).max(r.1 + 2.0 * size)))
-    };
-    match route {
-        Route::Loop => Vec::new(),
-        Route::Zigzag => {
-            let mut pts = vec![home];
-            for (i, dy) in [3.0, 6.0, 9.0, 12.0].iter().enumerate() {
-                let side = if i % 2 == 0 { swing } else { -swing };
-                pts.push(clamp((home.0 + side * 4.0 * size, home.1 - dy * size), here));
+const SWEEPS: [Sweep; 3] = [Sweep::Border, Sweep::Zigzag, Sweep::Cross];
+
+/// Grand tour from `home`: sweeps the screen it is on, then every other screen (nearest first),
+/// then comes home. `screens` are work areas (left, top, right, bottom); `picks` choose each
+/// screen's sweep and direction. Every point stays inside a screen.
+fn tour_points(home: (f32, f32), size: f32, screens: &[(f32, f32, f32, f32)], picks: &[u32]) -> Vec<(f32, f32)> {
+    let inside = |p: (f32, f32), r: &(f32, f32, f32, f32)| p.0 >= r.0 && p.0 < r.2 && p.1 >= r.1 && p.1 < r.3;
+    let fallback = (home.0 - 800.0, home.1 - 600.0, home.0 + 800.0, home.1 + 200.0);
+    let here = screens.iter().copied().find(|r| inside(home, r)).unwrap_or(fallback);
+    let center = |r: &(f32, f32, f32, f32)| ((r.0 + r.2) / 2.0, (r.1 + r.3) / 2.0);
+    let mut order: Vec<(f32, f32, f32, f32)> = vec![here];
+    let mut rest: Vec<_> = screens.iter().copied().filter(|r| *r != here).collect();
+    let hc = center(&here);
+    rest.sort_by(|a, b| {
+        let d = |r: &(f32, f32, f32, f32)| (center(r).0 - hc.0).powi(2) + (center(r).1 - hc.1).powi(2);
+        d(a).total_cmp(&d(b))
+    });
+    order.extend(rest);
+
+    let mut pts = vec![home];
+    for (k, r) in order.iter().enumerate() {
+        let pick = picks.get(k).copied().unwrap_or(k as u32);
+        let m = 3.0 * size;
+        let (l, t, rt, b) = (r.0 + m, r.1 + m, (r.2 - 2.0 * m).max(r.0 + m), (r.3 - 2.0 * m).max(r.1 + m));
+        let flip = pick & 8 != 0;
+        let mut sweep: Vec<(f32, f32)> = match SWEEPS[(pick % 3) as usize] {
+            Sweep::Border => vec![(l, t), (rt, t), (rt, b), (l, b), (l, (t + b) / 2.0)],
+            Sweep::Zigzag => (0..6)
+                .map(|i| {
+                    let y = t + (b - t) * i as f32 / 5.0;
+                    (if i % 2 == 0 { l } else { rt }, y)
+                })
+                .collect(),
+            Sweep::Cross => vec![(l, t), (rt, b), (rt, t), (l, b), ((l + rt) / 2.0, (t + b) / 2.0)],
+        };
+        if flip {
+            for p in &mut sweep {
+                p.0 = l + rt - p.0;
             }
-            pts.push(clamp((home.0, home.1 - 5.0 * size), here));
-            pts.push(home);
-            pts
         }
-        Route::ScreenEdge => {
-            let edge_x = if swing > 0.0 { here.2 - 2.0 * size } else { here.0 + size };
-            let top = here.1 + 3.0 * size;
-            vec![
-                home,
-                clamp(((home.0 + edge_x) / 2.0, home.1 - 8.0 * size), here),
-                clamp((edge_x, top), here),
-                clamp((edge_x, (top + home.1) / 2.0), here),
-                clamp(((home.0 + edge_x) / 2.0, home.1 - 4.0 * size), here),
-                home,
-            ]
-        }
-        Route::OtherMonitor => {
-            let Some(other) = screens.iter().copied().find(|r| *r != here) else {
-                return route_points(Route::ScreenEdge, home, size, swing, screens);
-            };
-            let center = ((other.0 + other.2) / 2.0, (other.1 + other.3) / 2.0);
-            vec![
-                home,
-                clamp((home.0, home.1 - 6.0 * size), here),
-                center,
-                clamp((center.0 + swing * 5.0 * size, center.1 - 4.0 * size), other),
-                clamp((home.0 - swing * 4.0 * size, home.1 - 7.0 * size), here),
-                home,
-            ]
-        }
+        pts.extend(sweep);
     }
+    // Back over the home screen, then down into the slot.
+    let above = (home.0, (home.1 - 6.0 * size).max(here.1 + 3.0 * size));
+    pts.push(above);
+    pts.push(home);
+    pts
 }
 
 /// Work areas of all monitors, in screen pixels.
@@ -941,15 +958,10 @@ unsafe fn create(
         st.mode = FlightMode::Joyride;
         st.dur = JOYRIDE_SECS;
         let screens = monitor_work_areas();
-        let mut routes = vec![Route::Loop, Route::Zigzag, Route::ScreenEdge];
-        if screens.len() > 1 {
-            // A second screen is the most fun trip; give it double weight.
-            routes.extend([Route::OtherMonitor, Route::OtherMonitor]);
-        }
-        let pick = routes[(st.rand01() * routes.len() as f32) as usize % routes.len()];
-        st.route = route_points(pick, home_pt, home.size as f32, st.swing, &screens);
+        let picks: Vec<u32> = (0..screens.len().max(1)).map(|_| (st.rand01() * 1_000_000.0) as u32).collect();
+        st.route = tour_points(home_pt, home.size as f32, &screens, &picks);
         if !st.route.is_empty() {
-            st.dur = (path_len(&st.route) / JOYRIDE_SPEED).clamp(2.2, 7.0);
+            st.dur = (path_len(&st.route) / JOYRIDE_SPEED).clamp(4.0, 25.0);
         }
         st.text = st.lines.jetpack.clone();
         st.t0 = Instant::now();
@@ -1030,23 +1042,32 @@ mod tests {
     }
 
     #[test]
-    fn routes_start_and_end_home_and_reach_the_other_screen() {
-        let screens = [(0.0, 0.0, 1920.0, 1040.0), (1920.0, 0.0, 3840.0, 1040.0)];
+    fn grand_tour_visits_every_screen_and_comes_home() {
+        let screens = [(0.0, 0.0, 1920.0, 1040.0), (1920.0, 0.0, 3840.0, 1040.0), (-1280.0, 100.0, 0.0, 1060.0)];
         let home = (1500.0, 600.0);
-        for route in [Route::Zigzag, Route::ScreenEdge, Route::OtherMonitor] {
-            for swing in [1.0, -1.0] {
-                let pts = route_points(route, home, 24.0, swing, &screens);
-                assert_eq!(waypoint_pos(&pts, 0.0), home, "{route:?}");
-                assert_eq!(waypoint_pos(&pts, 1.0), home, "{route:?}");
-                assert!(path_len(&pts) > 200.0, "{route:?} too short");
+        for pick in [0u32, 1, 2, 8, 9, 10] {
+            let pts = tour_points(home, 24.0, &screens, &[pick, pick + 1, pick + 2]);
+            assert_eq!(waypoint_pos(&pts, 0.0), home);
+            assert_eq!(waypoint_pos(&pts, 1.0), home);
+            for r in &screens {
+                let hits = pts.iter().filter(|p| p.0 >= r.0 && p.0 < r.2 && p.1 >= r.1 && p.1 < r.3).count();
+                assert!(hits >= 4, "screen {r:?} barely visited ({hits}) with pick {pick}");
             }
+            // Every waypoint is on some screen.
+            assert!(pts.iter().all(|p| screens.iter().any(|r| p.0 >= r.0 && p.0 <= r.2 && p.1 >= r.1 && p.1 <= r.3)));
+            assert!(path_len(&pts) > 5000.0);
         }
-        let trip = route_points(Route::OtherMonitor, home, 24.0, 1.0, &screens);
-        assert!(trip.iter().any(|p| p.0 > 1920.0), "never reaches the second screen: {trip:?}");
-        // One screen: the monitor trip falls back to a screen-edge trip.
-        let single = route_points(Route::OtherMonitor, home, 24.0, 1.0, &screens[..1]);
-        assert_eq!(single, route_points(Route::ScreenEdge, home, 24.0, 1.0, &screens[..1]));
-        assert!(single.iter().all(|p| p.0 <= 1920.0 && p.1 >= 0.0));
+        // Single screen: still a full sweep of it.
+        let one = tour_points(home, 24.0, &screens[..1], &[0]);
+        assert!(path_len(&one) > 3000.0);
+    }
+
+    #[test]
+    fn waypoint_speed_is_even_in_the_cruise() {
+        let pts = [(0.0, 0.0), (100.0, 0.0), (1100.0, 0.0), (1200.0, 0.0)];
+        let step = |t: f32| (waypoint_pos(&pts, t + 0.01).0 - waypoint_pos(&pts, t).0).abs();
+        let (a, b) = (step(0.2), step(0.7));
+        assert!((a - b).abs() < a * 0.25, "uneven cruise speed: {a} vs {b}");
     }
 
     #[test]

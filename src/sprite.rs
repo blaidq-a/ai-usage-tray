@@ -67,6 +67,118 @@ enum FlightMode {
 }
 
 pub const JOYRIDE_SECS: f32 = 2.6;
+/// Waypoint joyrides travel at about this many pixels per second.
+const JOYRIDE_SPEED: f32 = 900.0;
+
+/// Point on a Catmull-Rom curve through `pts` at `t` (eased); exactly the first point at 0 and
+/// the last at 1.
+fn waypoint_pos(pts: &[(f32, f32)], t: f32) -> (f32, f32) {
+    let n = pts.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let t = t.clamp(0.0, 1.0);
+    if n == 1 || t <= 0.0 {
+        return pts[0];
+    }
+    if t >= 1.0 {
+        return pts[n - 1];
+    }
+    let e = t * t * (3.0 - 2.0 * t);
+    let f = e * (n - 1) as f32;
+    let i = (f.floor() as usize).min(n - 2);
+    let u = f - i as f32;
+    let p = |k: isize| pts[k.clamp(0, n as isize - 1) as usize];
+    let (p0, p1, p2, p3) = (p(i as isize - 1), p(i as isize), p(i as isize + 1), p(i as isize + 2));
+    let cr = |a: f32, b: f32, c: f32, d: f32| {
+        0.5 * (2.0 * b + (-a + c) * u + (2.0 * a - 5.0 * b + 4.0 * c - d) * u * u + (-a + 3.0 * b - 3.0 * c + d) * u * u * u)
+    };
+    (cr(p0.0, p1.0, p2.0, p3.0), cr(p0.1, p1.1, p2.1, p3.1))
+}
+
+fn path_len(pts: &[(f32, f32)]) -> f32 {
+    pts.windows(2).map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt()).sum()
+}
+
+/// Joyride routes besides the loop-the-loop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Route {
+    Loop,
+    Zigzag,
+    ScreenEdge,
+    OtherMonitor,
+}
+
+/// Waypoints for `route` starting and ending at `home`. `screens` are monitor work areas
+/// (left, top, right, bottom); the first one containing `home` is "here". Empty for `Loop`.
+fn route_points(route: Route, home: (f32, f32), size: f32, swing: f32, screens: &[(f32, f32, f32, f32)]) -> Vec<(f32, f32)> {
+    let here = screens
+        .iter()
+        .copied()
+        .find(|r| home.0 >= r.0 && home.0 < r.2 && home.1 >= r.1 && home.1 < r.3)
+        .unwrap_or((home.0 - 800.0, home.1 - 600.0, home.0 + 800.0, home.1 + 200.0));
+    let clamp = |p: (f32, f32), r: (f32, f32, f32, f32)| {
+        (p.0.clamp(r.0 + size, (r.2 - 2.0 * size).max(r.0 + size)), p.1.clamp(r.1 + 2.0 * size, (r.3 - size).max(r.1 + 2.0 * size)))
+    };
+    match route {
+        Route::Loop => Vec::new(),
+        Route::Zigzag => {
+            let mut pts = vec![home];
+            for (i, dy) in [3.0, 6.0, 9.0, 12.0].iter().enumerate() {
+                let side = if i % 2 == 0 { swing } else { -swing };
+                pts.push(clamp((home.0 + side * 4.0 * size, home.1 - dy * size), here));
+            }
+            pts.push(clamp((home.0, home.1 - 5.0 * size), here));
+            pts.push(home);
+            pts
+        }
+        Route::ScreenEdge => {
+            let edge_x = if swing > 0.0 { here.2 - 2.0 * size } else { here.0 + size };
+            let top = here.1 + 3.0 * size;
+            vec![
+                home,
+                clamp(((home.0 + edge_x) / 2.0, home.1 - 8.0 * size), here),
+                clamp((edge_x, top), here),
+                clamp((edge_x, (top + home.1) / 2.0), here),
+                clamp(((home.0 + edge_x) / 2.0, home.1 - 4.0 * size), here),
+                home,
+            ]
+        }
+        Route::OtherMonitor => {
+            let Some(other) = screens.iter().copied().find(|r| *r != here) else {
+                return route_points(Route::ScreenEdge, home, size, swing, screens);
+            };
+            let center = ((other.0 + other.2) / 2.0, (other.1 + other.3) / 2.0);
+            vec![
+                home,
+                clamp((home.0, home.1 - 6.0 * size), here),
+                center,
+                clamp((center.0 + swing * 5.0 * size, center.1 - 4.0 * size), other),
+                clamp((home.0 - swing * 4.0 * size, home.1 - 7.0 * size), here),
+                home,
+            ]
+        }
+    }
+}
+
+/// Work areas of all monitors, in screen pixels.
+fn monitor_work_areas() -> Vec<(f32, f32, f32, f32)> {
+    use windows_sys::Win32::Foundation::{BOOL, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HMONITOR, MONITORINFO};
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let out = &mut *(data as *mut Vec<(f32, f32, f32, f32)>);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(m, &mut mi) != 0 {
+            let r = mi.rcWork;
+            out.push((r.left as f32, r.top as f32, r.right as f32, r.bottom as f32));
+        }
+        1
+    }
+    let mut out: Vec<(f32, f32, f32, f32)> = Vec::new();
+    unsafe { EnumDisplayMonitors(ptr::null_mut(), ptr::null(), Some(each), &mut out as *mut _ as LPARAM) };
+    out
+}
 
 /// Joyride path: up and out to one side, a loop-the-loop at the top, then home. Exactly `home`
 /// at t = 0 and t = 1. `swing` is +1 or -1 (which side), `size` the logo edge in pixels.
@@ -233,6 +345,8 @@ struct Sprite {
     mode: FlightMode,
     /// Joyride side, +1 or -1.
     swing: f32,
+    /// Waypoints of a non-loop joyride (empty: loop-the-loop).
+    route: Vec<(f32, f32)>,
     from: (f32, f32),
     to: (f32, f32),
     dur: f32,
@@ -575,7 +689,9 @@ fn tick(hwnd: isize) {
             }
             Phase::Flying => {
                 let t = (st.t0.elapsed().as_secs_f32() / st.dur).clamp(0.0, 1.0);
-                let np = if st.mode == FlightMode::Joyride {
+                let np = if st.mode == FlightMode::Joyride && !st.route.is_empty() {
+                    waypoint_pos(&st.route, t)
+                } else if st.mode == FlightMode::Joyride {
                     joyride_pos(st.to, st.home.size as f32, st.swing, t)
                 } else {
                     flight_pos(st.mode, st.from, st.to, t)
@@ -756,6 +872,7 @@ unsafe fn create(
         phase: Phase::Dragging,
         mode: FlightMode::Jetpack,
         swing: if seed & 2 == 0 { 1.0 } else { -1.0 },
+        route: Vec::new(),
         from: (0.0, 0.0),
         to: (0.0, 0.0),
         dur: 1.0,
@@ -823,6 +940,17 @@ unsafe fn create(
         st.to = home_pt;
         st.mode = FlightMode::Joyride;
         st.dur = JOYRIDE_SECS;
+        let screens = monitor_work_areas();
+        let mut routes = vec![Route::Loop, Route::Zigzag, Route::ScreenEdge];
+        if screens.len() > 1 {
+            // A second screen is the most fun trip; give it double weight.
+            routes.extend([Route::OtherMonitor, Route::OtherMonitor]);
+        }
+        let pick = routes[(st.rand01() * routes.len() as f32) as usize % routes.len()];
+        st.route = route_points(pick, home_pt, home.size as f32, st.swing, &screens);
+        if !st.route.is_empty() {
+            st.dur = (path_len(&st.route) / JOYRIDE_SPEED).clamp(2.2, 7.0);
+        }
         st.text = st.lines.jetpack.clone();
         st.t0 = Instant::now();
         st.phase = Phase::Flying;
@@ -899,6 +1027,26 @@ mod tests {
         assert_eq!(choose_mode(369, 32, 400), FlightMode::Jetpack);
         assert_eq!(choose_mode(400, 32, 400), FlightMode::Jetpack);
         assert_eq!(choose_mode(900, 32, 400), FlightMode::Jetpack);
+    }
+
+    #[test]
+    fn routes_start_and_end_home_and_reach_the_other_screen() {
+        let screens = [(0.0, 0.0, 1920.0, 1040.0), (1920.0, 0.0, 3840.0, 1040.0)];
+        let home = (1500.0, 600.0);
+        for route in [Route::Zigzag, Route::ScreenEdge, Route::OtherMonitor] {
+            for swing in [1.0, -1.0] {
+                let pts = route_points(route, home, 24.0, swing, &screens);
+                assert_eq!(waypoint_pos(&pts, 0.0), home, "{route:?}");
+                assert_eq!(waypoint_pos(&pts, 1.0), home, "{route:?}");
+                assert!(path_len(&pts) > 200.0, "{route:?} too short");
+            }
+        }
+        let trip = route_points(Route::OtherMonitor, home, 24.0, 1.0, &screens);
+        assert!(trip.iter().any(|p| p.0 > 1920.0), "never reaches the second screen: {trip:?}");
+        // One screen: the monitor trip falls back to a screen-edge trip.
+        let single = route_points(Route::OtherMonitor, home, 24.0, 1.0, &screens[..1]);
+        assert_eq!(single, route_points(Route::ScreenEdge, home, 24.0, 1.0, &screens[..1]));
+        assert!(single.iter().all(|p| p.0 <= 1920.0 && p.1 >= 0.0));
     }
 
     #[test]

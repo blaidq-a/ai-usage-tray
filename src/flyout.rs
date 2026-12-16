@@ -457,8 +457,8 @@ fn anim_tick(st: &mut FlyoutState) -> bool {
     active
 }
 
-/// About one plain click in six sends the logo on a jetpack joyride instead of a shake.
-const JOYRIDE_ONE_IN: u64 = 6;
+/// About one plain click in twenty (5 %) sends the logo on a jetpack joyride instead of a shake.
+const JOYRIDE_ONE_IN: u64 = 20;
 
 fn roll_joyride() -> bool {
     use std::hash::{BuildHasher, Hasher};

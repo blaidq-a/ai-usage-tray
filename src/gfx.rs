@@ -1220,3 +1220,79 @@ pub fn render_canvas_to_bmp<F: FnOnce(&Canvas)>(
     out.extend_from_slice(&pixels);
     let _ = std::fs::write(path, out);
 }
+
+// ---- Additions for the draggable sprite (src/sprite.rs) -------------------------------------
+
+/// Owns a GDI+ bitmap and disposes it on drop (after the graphics context over it).
+struct BitmapGuard(*mut GpBitmap);
+
+impl Drop for BitmapGuard {
+    fn drop(&mut self) {
+        unsafe {
+            GdipDisposeImage(self.0 as *mut GpImage);
+        }
+    }
+}
+
+/// A `Canvas` that draws straight into a caller-owned 32bpp premultiplied-ARGB pixel buffer
+/// (e.g. a top-down DIB section for `UpdateLayeredWindow`). Derefs to `Canvas`.
+pub struct BufferCanvas {
+    // Field order matters: the graphics context must be dropped before the bitmap.
+    canvas: Canvas,
+    _bmp: BitmapGuard,
+}
+
+impl std::ops::Deref for BufferCanvas {
+    type Target = Canvas;
+    fn deref(&self) -> &Canvas {
+        &self.canvas
+    }
+}
+
+/// Creates a canvas over `bits` (`width * height * 4` bytes, stride `width * 4`, premultiplied
+/// ARGB). The buffer must outlive the returned canvas.
+pub unsafe fn canvas_over_pargb(width: i32, height: i32, bits: *mut u8) -> Option<BufferCanvas> {
+    if width <= 0 || height <= 0 || bits.is_null() {
+        return None;
+    }
+    let mut bmp: *mut GpBitmap = ptr::null_mut();
+    // 0x000E200B = PixelFormat32bppPARGB
+    if GdipCreateBitmapFromScan0(width, height, width * 4, 0x000E200B, bits, &mut bmp) != 0
+        || bmp.is_null()
+    {
+        return None;
+    }
+    let guard = BitmapGuard(bmp);
+    let mut g: *mut GpGraphics = ptr::null_mut();
+    if GdipGetImageGraphicsContext(bmp as *mut GpImage, &mut g) != 0 || g.is_null() {
+        return None;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeHighQuality);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
+    GdipSetCompositingQuality(g, CompositingQualityHighQuality);
+    // ClearType fringes badly on a per-pixel-alpha surface; use plain anti-aliasing.
+    GdipSetTextRenderingHint(g, windows_sys::Win32::Graphics::GdiPlus::TextRenderingHintAntiAlias);
+    GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+    Some(BufferCanvas { canvas: Canvas { g }, _bmp: guard })
+}
+
+impl Canvas {
+    /// Rotates subsequent drawing by `deg` degrees around (`cx`, `cy`). Undo with `reset_transform`.
+    pub fn rotate_about(&self, cx: f32, cy: f32, deg: f32) {
+        use windows_sys::Win32::Graphics::GdiPlus::{
+            GdipRotateWorldTransform, GdipTranslateWorldTransform,
+        };
+        unsafe {
+            GdipTranslateWorldTransform(self.g, cx, cy, MatrixOrderPrepend);
+            GdipRotateWorldTransform(self.g, deg, MatrixOrderPrepend);
+            GdipTranslateWorldTransform(self.g, -cx, -cy, MatrixOrderPrepend);
+        }
+    }
+
+    /// Clears any world transform (rotation/scale) set earlier.
+    pub fn reset_transform(&self) {
+        unsafe {
+            windows_sys::Win32::Graphics::GdiPlus::GdipResetWorldTransform(self.g);
+        }
+    }
+}

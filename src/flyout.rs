@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos,
+    CreateWindowExW, DefWindowProcW, MessageBoxW, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos,
     GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
     RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
     ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
@@ -43,6 +43,7 @@ pub const ACT_TOGGLE_AG_CLAUDE: usize = 6;
 pub const ACT_QUIT: usize = 7;
 pub const ACT_RECHECK_AUTH: usize = 8;
 const WM_CLAUDE_LOGIN_DONE: u32 = 0x8000 + 23;
+const WM_REDEEM_DONE: u32 = 0x8000 + 24;
 
 const FLYOUT_W: f32 = 356.0;
 const MAX_FLYOUT_H: f32 = 640.0;
@@ -59,6 +60,8 @@ const ANTIGRAVITY_FILTER_ROW_H: f32 = 34.0;
 const TIMER_SHIMMER: usize = 201;
 const TIMER_COPIED: usize = 202;
 const TIMER_REACTION: usize = 203;
+const TIMER_REDEEM_MSG: usize = 204;
+const REDEEM_MSG_SECS: u64 = 6;
 const SHAKE_MS: u64 = 420;
 const REACTION_MS: u64 = 2400;
 
@@ -72,6 +75,7 @@ enum HitAction {
     Quit,
     React(String),
     ClaudeLogin,
+    RedeemReset(String),
     ToggleExpand(String),
     ToggleAgGemini,
     ToggleAgClaude,
@@ -117,6 +121,11 @@ struct FlyoutState {
     next_reaction: HashMap<String, usize>,
     claude_login_running: bool,
     claude_login_failed: bool,
+    redeem_running: HashSet<String>,
+    /// (provider id, outcome text, when) shown in the credits row for a few seconds.
+    redeem_message: Option<(String, String, Instant)>,
+    /// A confirm dialog is open; losing focus to it must not hide the flyout.
+    modal_open: bool,
     scroll_y: f32,
     content_h: f32,
     hover_idx: Option<usize>,
@@ -142,6 +151,9 @@ fn state() -> &'static Mutex<FlyoutState> {
             next_reaction: HashMap::new(),
             claude_login_running: false,
             claude_login_failed: false,
+            redeem_running: HashSet::new(),
+            redeem_message: None,
+            modal_open: false,
             scroll_y: 0.0,
             content_h: 220.0,
             hover_idx: None,
@@ -272,6 +284,35 @@ fn sparkline_section_height(p: &ProviderUsage) -> f32 {
     sparkline_buckets(p).count() as f32 * SPARKLINE_ROW_H
 }
 
+const CREDITS_ROW_H: f32 = 26.0;
+
+fn redeem_message_for<'a>(st: &'a FlyoutState, id: &str) -> Option<&'a str> {
+    st.redeem_message
+        .as_ref()
+        .filter(|(pid, _, at)| pid == id && at.elapsed().as_secs() < REDEEM_MSG_SECS)
+        .map(|(_, text, _)| text.as_str())
+}
+
+fn credits_row_visible(st: &FlyoutState, p: &ProviderUsage) -> bool {
+    p.reset_credits.as_ref().is_some_and(|c| c.available > 0 && c.next_id.is_some())
+        || st.redeem_running.contains(&p.provider_id)
+        || redeem_message_for(st, &p.provider_id).is_some()
+}
+
+fn credits_text(p: &ProviderUsage) -> String {
+    let Some(c) = &p.reset_credits else { return String::new() };
+    let mut text = format!("{} {}", c.available, i18n::pick("reset credits", "sıfırlama hakkı"));
+    if let Some(at) = c.next_expires_utc {
+        let left = i18n::format_duration_secs((at - Utc::now()).num_seconds());
+        text.push_str(&format!(
+            " · {} {left} {}",
+            i18n::pick("next expires in", "en yakını"),
+            i18n::pick("", "sonra bitiyor"),
+        ));
+    }
+    text.trim_end().to_string()
+}
+
 fn measure_content_height(st: &FlyoutState) -> f32 {
     if st.results.is_empty() {
         return 112.0;
@@ -314,6 +355,9 @@ fn measure_content_height(st: &FlyoutState) -> f32 {
             if !extra.is_empty() && !st.settings.compact_mode {
                 y += 18.0;
             }
+        }
+        if credits_row_visible(st, p) {
+            y += CREDITS_ROW_H;
         }
 
         if st.expanded.contains(&p.provider_id) {
@@ -971,6 +1015,44 @@ fn draw_flyout_on_canvas(c: &Canvas, w: f32, h: f32) {
                         }
                     }
 
+                    if credits_row_visible(&st, p) {
+                        if y + CREDITS_ROW_H > body_top && y < body_bottom {
+                            let running = st.redeem_running.contains(&p.provider_id);
+                            let can_redeem = !running
+                                && p.reset_credits.as_ref().is_some_and(|c| c.available > 0 && c.next_id.is_some());
+                            let mut text_right = w - 16.0;
+                            if running || can_redeem {
+                                let label = if running {
+                                    i18n::pick("Resetting…", "Sıfırlanıyor…")
+                                } else {
+                                    i18n::pick("Reset", "Sıfırla")
+                                };
+                                let button_w = c.measure_text_width(label, 10.5, true) + 14.0;
+                                let button_x = w - 16.0 - button_w;
+                                let hover = can_redeem && hover_idx == Some(hits.len());
+                                c.fill_round_rect(button_x, y, button_w, 20.0, 6.0, if hover { th.surface_hover } else { th.surface });
+                                c.draw_text(label, button_x, y, button_w, 20.0, 10.5, true, th.text, Align::Center);
+                                if can_redeem {
+                                    let hit_top = y.max(body_top);
+                                    hits.push(HitBox {
+                                        x: button_x,
+                                        y: hit_top,
+                                        w: button_w,
+                                        h: (y + 20.0).min(body_bottom) - hit_top,
+                                        action: HitAction::RedeemReset(p.provider_id.clone()),
+                                    });
+                                }
+                                text_right = button_x - 8.0;
+                            }
+                            let (text, color) = match redeem_message_for(&st, &p.provider_id) {
+                                Some(msg) => (msg.to_string(), th.text),
+                                None => (credits_text(p), th.muted),
+                            };
+                            c.draw_text(&text, 18.0, y, text_right - 18.0, 20.0, 10.5, false, color, Align::Left);
+                        }
+                        y += CREDITS_ROW_H;
+                    }
+
                     // Expandable drawer
                     if expanded_clone.contains(&p.provider_id) {
                         y += DRAWER_GAP;
@@ -1528,6 +1610,14 @@ unsafe extern "system" fn flyout_wnd_proc(
             state().lock().unwrap_or_else(|e| e.into_inner()).reaction = None;
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_REDEEM_DONE => {
+            let main_hwnd = state().lock().unwrap_or_else(|e| e.into_inner()).main_hwnd as HWND;
+            // The forced fetch left a fresh result in the rate guard; the app-wide refresh picks it up.
+            PostMessageW(main_hwnd, WM_APP_ACTION, ACT_RECHECK_AUTH, 0);
+            SetTimer(hwnd, TIMER_REDEEM_MSG, (REDEEM_MSG_SECS * 1000) as u32, None);
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
         WM_CLAUDE_LOGIN_DONE => {
             let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
             st.claude_login_running = false;
@@ -1541,8 +1631,10 @@ unsafe extern "system" fn flyout_wnd_proc(
         WM_ACTIVATE => {
             let low = (wparam & 0xFFFF) as u32;
             if low == WA_INACTIVE {
-                let pinned = state().lock().unwrap_or_else(|e| e.into_inner()).pinned;
-                if !pinned {
+                let st = state().lock().unwrap_or_else(|e| e.into_inner());
+                let keep = st.pinned || st.modal_open;
+                drop(st);
+                if !keep {
                     ShowWindow(hwnd, SW_HIDE);
                 }
             }
@@ -1670,6 +1762,47 @@ unsafe extern "system" fn flyout_wnd_proc(
                         drop(st);
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
+                    HitAction::RedeemReset(pid) => {
+                        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                        let credit = st.results.iter()
+                            .find(|p| p.provider_id == pid)
+                            .and_then(|p| p.reset_credits.as_ref())
+                            .and_then(|c| c.next_id.clone());
+                        if st.redeem_running.contains(&pid) || st.modal_open {
+                            return 0;
+                        }
+                        let Some(credit) = credit else { return 0 };
+                        let settings = st.settings.clone();
+                        st.modal_open = true;
+                        drop(st);
+                        let body = crate::gfx::to_wide(i18n::pick(
+                            "This uses one credit and clears the current limit windows. It cannot be undone.",
+                            "Bir hak kullanılacak ve mevcut limit pencereleri sıfırlanacak. Geri alınamaz.",
+                        ));
+                        let title = crate::gfx::to_wide(i18n::pick("Use a reset credit?", "Sıfırlama hakkı kullanılsın mı?"));
+                        let answer = MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+                        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                        st.modal_open = false;
+                        // Re-check: a second click could have started one while the dialog was open.
+                        if answer != IDOK || !st.redeem_running.insert(pid.clone()) {
+                            return 0;
+                        }
+                        drop(st);
+                        let window = hwnd as usize;
+                        std::thread::spawn(move || {
+                            let outcome = crate::reset_credits::redeem(&pid, &credit);
+                            let fresh = providers::fetch_single_forced(&pid, &settings);
+                            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                            st.redeem_running.remove(&pid);
+                            st.redeem_message = Some((pid.clone(), outcome.message(), Instant::now()));
+                            if let Some(slot) = st.results.iter_mut().find(|p| p.provider_id == pid) {
+                                *slot = fresh;
+                            }
+                            drop(st);
+                            PostMessageW(window as HWND, WM_REDEEM_DONE, 0, 0);
+                        });
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
                     HitAction::ToggleExpand(pid) => {
                         {
                             let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
@@ -1726,6 +1859,9 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
                 st.shimmer_phase = (st.shimmer_phase + 0.045) % 1.0;
                 drop(st);
+                InvalidateRect(hwnd, ptr::null(), 0);
+            } else if wparam == TIMER_REDEEM_MSG {
+                KillTimer(hwnd, TIMER_REDEEM_MSG);
                 InvalidateRect(hwnd, ptr::null(), 0);
             } else if wparam == TIMER_COPIED {
                 KillTimer(hwnd, TIMER_COPIED);

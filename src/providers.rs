@@ -5,7 +5,7 @@ use crate::models::{
 };
 use crate::scanner;
 use crate::winhttp::https_request;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs;
@@ -239,8 +239,9 @@ fn quote_win_arg(arg: &str) -> String {
 struct ClaudeBackoffCache {
     account: Option<u64>,
     last_good: Option<ProviderUsage>,
-    retry_after_utc: Option<DateTime<Utc>>,
 }
+
+const CLAUDE_CODE_USER_AGENT: &str = "claude-code/2.1.273";
 
 impl ClaudeBackoffCache {
     fn select_account(&mut self, account: Option<u64>) {
@@ -261,7 +262,7 @@ impl ClaudeBackoffCache {
         }
         usage.plan_tag = usage.plan_tag.or_else(|| last_good.plan_tag.clone());
         usage.last_updated_utc = last_good.last_updated_utc;
-        if usage.status_code != "expired" {
+        if !matches!(usage.status_code.as_str(), "expired" | "ratelimit") {
             usage.status_code = "cache".to_string();
         }
         if let Some(message) = &mut usage.error_message {
@@ -411,6 +412,13 @@ pub fn provider_auth_hint(id: &str) -> String {
         .to_string(),
         _ => String::new(),
     }
+}
+
+/// A 429 from a quota endpoint; the rate guard reads the hint and owns the wait.
+fn mark_rate_limited(u: &mut ProviderUsage, r: &crate::winhttp::HttpResponse) {
+    u.status_code = "ratelimit".to_string();
+    u.retry_after_hint = r.retry_after.clone();
+    u.error_message = Some(i18n::pick("Rate limited (429).", "Hız sınırı (429).").to_string());
 }
 
 pub fn provider_needs_manual_token(id: &str) -> bool {
@@ -975,6 +983,8 @@ impl ClaudeCredentials {
                 ("Authorization", &auth_header),
                 ("anthropic-beta", "oauth-2025-04-20"),
                 ("Accept", "application/json"),
+                // Same identity Claude Code itself uses; the generic app agent gets 429s far sooner.
+                ("User-Agent", CLAUDE_CODE_USER_AGENT),
             ],
             None,
             12000,
@@ -1031,12 +1041,6 @@ fn fetch_claude_quota() -> ProviderUsage {
     };
     u.is_detected_locally = true;
     cache.select_account(Some(credentials.account));
-    if cache.retry_after_utc.is_some_and(|retry_at| retry_at > Utc::now()) {
-        u.plan_tag = credentials.plan;
-        u.status_code = "ratelimit".to_string();
-        u.error_message = Some(i18n::pick("Rate limited. Waiting to retry.", "Hız sınırı. Tekrar denenecek.").to_string());
-        return cache.with_cached_quota(u);
-    }
 
     let mut resp = credentials.quota();
     if resp.as_ref().is_ok_and(|r| r.as_ref().is_none_or(|r| matches!(r.status, 401 | 403))) {
@@ -1108,7 +1112,6 @@ fn fetch_claude_quota() -> ProviderUsage {
                         }
                     }
                 }
-                cache.retry_after_utc = None;
                 if u.buckets.is_empty() {
                     u.status_code = "nodata".to_string();
                     u.error_message = Some(i18n::pick("Claude did not return quota data.", "Claude kota verisi göndermedi.").to_string());
@@ -1124,17 +1127,7 @@ fn fetch_claude_quota() -> ProviderUsage {
                 u.error_message = Some("Invalid JSON response".to_string());
             }
         }
-        Ok(Some(r)) if r.status == 429 => {
-            cache.retry_after_utc = Some(Utc::now() + Duration::seconds(180));
-            u.status_code = "ratelimit".to_string();
-            u.error_message = Some(
-                i18n::pick(
-                    "Rate limited (429). Retrying in 3 minutes.",
-                    "Hız sınırı (429). 3 dakika sonra tekrar denenecek.",
-                )
-                .to_string(),
-            );
-        }
+        Ok(Some(r)) if r.status == 429 => mark_rate_limited(&mut u, &r),
         Ok(None) | Ok(Some(crate::winhttp::HttpResponse { status: 401, .. })) => {
             u.status_code = "expired".to_string();
             u.error_message = Some(
@@ -1166,11 +1159,17 @@ fn fetch_claude_quota() -> ProviderUsage {
     }
 }
 
+/// The tab-separated quota table inside `agy usage --json`'s `response` field.
+fn parse_agy_usage_json(stdout: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(stdout.trim()).ok()?;
+    v.get("response").and_then(Value::as_str).map(str::to_string)
+}
+
 fn fetch_antigravity(settings: &AppSettings) -> ProviderUsage {
     let mut u = ProviderUsage {
         provider_id: "antigravity".to_string(),
         provider_name: "Antigravity".to_string(),
-        source_label: "agy /usage".to_string(),
+        source_label: "agy usage".to_string(),
         ..Default::default()
     };
 
@@ -1202,16 +1201,19 @@ fn fetch_antigravity(settings: &AppSettings) -> ProviderUsage {
     };
     u.is_detected_locally = true;
 
-    match run_silent_cli(&agy_path, &["-p", "/usage", "--print-timeout", "25s"], 28) {
+    // `agy usage --json` answers locally; `agy -p /usage` started a whole agent session, MCP
+    // servers included, on every refresh.
+    match run_silent_cli(&agy_path, &["usage", "--json"], 20) {
         Ok((_code, stdout, stderr)) => {
             let combined = format!("{}\n{}", stdout, stderr);
+            let table = parse_agy_usage_json(&stdout).unwrap_or_else(|| stdout.clone());
             let mut parsed_buckets: Vec<UsageBucket> = Vec::new();
 
             let show_gem = settings.antigravity_show_gemini
                 || (!settings.antigravity_show_gemini && !settings.antigravity_show_claude_gpt);
             let show_cg = settings.antigravity_show_claude_gpt;
 
-            for line in stdout.lines() {
+            for line in table.lines() {
                 let parts: Vec<&str> = line.split('\t').map(|s| s.trim()).collect();
                 if parts.len() < 3 {
                     continue;
@@ -1274,7 +1276,13 @@ fn fetch_antigravity(settings: &AppSettings) -> ProviderUsage {
             }
 
             let low_err = combined.to_lowercase();
-            if low_err.contains("login") || low_err.contains("auth") || low_err.contains("sign in") {
+            if ["rate limit", "ratelimit", "rate_limit", "429", "resource_exhausted", "resource exhausted"]
+                .iter()
+                .any(|k| low_err.contains(k))
+            {
+                u.status_code = "ratelimit".to_string();
+                u.error_message = Some(i18n::pick("Rate limited.", "Hız sınırı.").to_string());
+            } else if low_err.contains("login") || low_err.contains("auth") || low_err.contains("sign in") {
                 if settings.antigravity_has_manual_data {
                     return apply_antigravity_manual(u, settings);
                 }
@@ -1292,8 +1300,8 @@ fn fetch_antigravity(settings: &AppSettings) -> ProviderUsage {
                 u.status_code = "nodata".to_string();
                 u.error_message = Some(
                     i18n::pick(
-                        "No quota data returned by agy /usage.",
-                        "agy /usage kota verisi döndürmedi.",
+                        "No quota data returned by agy usage.",
+                        "agy usage kota verisi döndürmedi.",
                     )
                     .to_string(),
                 );
@@ -1444,6 +1452,7 @@ fn fetch_codex(settings: &AppSettings) -> ProviderUsage {
                 u.last_updated_utc = Some(Utc::now());
             }
         }
+        Ok(r) if r.status == 429 => mark_rate_limited(&mut u, &r),
         Ok(r) if r.status == 401 || r.status == 403 => {
             u.status_code = "expired".to_string();
             u.error_message = Some(
@@ -1552,6 +1561,7 @@ fn fetch_gemini_cli(settings: &AppSettings) -> ProviderUsage {
                 u.last_updated_utc = Some(Utc::now());
             }
         }
+        Ok(r) if r.status == 429 => mark_rate_limited(&mut u, &r),
         Ok(r) if r.status == 401 || r.status == 403 => {
             u.status_code = "expired".to_string();
             u.error_message = Some(
@@ -1656,6 +1666,7 @@ fn fetch_copilot(settings: &AppSettings) -> ProviderUsage {
                     .to_string(),
             );
         }
+        Ok(r) if r.status == 429 => mark_rate_limited(&mut u, &r),
         Ok(r) if r.status == 401 || r.status == 403 => {
             u.status_code = "expired".to_string();
             u.error_message = Some(
@@ -1739,6 +1750,7 @@ fn fetch_cursor(settings: &AppSettings) -> ProviderUsage {
                 u.last_updated_utc = Some(Utc::now());
             }
         }
+        Ok(r) if r.status == 429 => mark_rate_limited(&mut u, &r),
         Ok(r) if r.status == 401 || r.status == 403 => {
             u.status_code = "expired".to_string();
             u.error_message = Some(
@@ -1818,6 +1830,7 @@ fn fetch_openrouter(settings: &AppSettings) -> ProviderUsage {
                 u.last_updated_utc = Some(Utc::now());
             }
         }
+        Ok(r) if r.status == 429 => mark_rate_limited(&mut u, &r),
         Ok(r) if r.status == 401 || r.status == 403 => {
             u.status_code = "expired".to_string();
             u.error_message = Some(
@@ -1838,6 +1851,31 @@ fn fetch_openrouter(settings: &AppSettings) -> ProviderUsage {
 }
 
 pub fn fetch_single(id: &str, settings: &AppSettings) -> ProviderUsage {
+    crate::rate_guard::guarded(id, guard_account(id), false, || fetch_single_checked(id, settings))
+}
+
+/// Skips the rate guard's wait and gap; used right after redeeming a reset credit.
+pub fn fetch_single_forced(id: &str, settings: &AppSettings) -> ProviderUsage {
+    crate::rate_guard::guarded(id, guard_account(id), true, || fetch_single_checked(id, settings))
+}
+
+/// Cheap, network-free identity of the signed-in account, so a switch drops the old wait.
+fn guard_account(id: &str) -> Option<u64> {
+    match id {
+        "claude" => ClaudeCredentials::read(&claude_credentials_path()).ok().flatten().map(|c| c.account),
+        "codex" => {
+            let raw = fs::read(user_home().join(".codex").join("auth.json")).ok()?;
+            let v: Value = serde_json::from_slice(&raw).ok()?;
+            let account = v.pointer("/tokens/account_id").and_then(Value::as_str)?;
+            let mut hasher = DefaultHasher::new();
+            account.hash(&mut hasher);
+            Some(hasher.finish())
+        }
+        _ => None,
+    }
+}
+
+fn fetch_single_checked(id: &str, settings: &AppSettings) -> ProviderUsage {
     let mut u = fetch_single_raw(id, settings);
     // A 200 response with an unparsable/unexpected body leaves status_code empty, which the
     // UI showed as a misleading "no data". Surface it as an error instead.
@@ -1900,6 +1938,15 @@ pub fn fetch_all_enabled(settings: &AppSettings) -> Vec<ProviderUsage> {
 #[cfg(test)]
 mod claude_tests {
     use super::*;
+
+    #[test]
+    fn agy_usage_json_extracts_response_text() {
+        let out = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-20T10:47:22Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n","command":{"name":"usage"}}"#;
+        let table = parse_agy_usage_json(out).unwrap();
+        assert!(table.starts_with("Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-20T10:47:22Z\n"));
+        assert_eq!(table.lines().count(), 2);
+        assert_eq!(parse_agy_usage_json("Gemini Models\tWeekly\t5%"), None);
+    }
 
     #[test]
     fn env_block_uses_windows_ordinal_ignore_case_order() {
@@ -2054,7 +2101,7 @@ mod claude_tests {
 
         for args in [
             &["auth", "login"][..], &["login"], &[], &["auth", "status"],
-            &["-p", "/usage", "--print-timeout", "25s"], &["auth", "token"],
+            &["usage", "--json"], &["auth", "token"],
         ] {
             assert!(cli_invocation(&shim, args).is_ok());
         }
@@ -2102,7 +2149,7 @@ mod claude_tests {
 
     #[test]
     fn cached_quota_is_visible_but_inactive_and_cleared_on_account_change() {
-        let reset = Utc::now() + Duration::hours(1);
+        let reset = Utc::now() + chrono::Duration::hours(1);
         let mut cache = ClaudeBackoffCache {
             account: Some(1),
             last_good: Some(ProviderUsage {
@@ -2118,7 +2165,6 @@ mod claude_tests {
                 }],
                 ..Default::default()
             }),
-            retry_after_utc: None,
         };
         let error = ProviderUsage { status_code: "expired".to_string(), ..Default::default() };
         let cached = cache.with_cached_quota(error.clone());

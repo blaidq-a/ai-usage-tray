@@ -196,6 +196,17 @@ pub struct ProviderUsage {
     pub last_updated_utc: Option<DateTime<Utc>>,
     pub buckets: Vec<UsageBucket>,
     pub local_stats: Option<LocalUsageStats>,
+    /// Raw Retry-After from a 429, read by the rate guard; never shown.
+    pub retry_after_hint: Option<String>,
+    /// Rate-limit reset credits the provider offers (Claude, Codex); None when it has none.
+    pub reset_credits: Option<ResetCredits>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResetCredits {
+    pub available: u32,
+    pub next_id: Option<String>,
+    pub next_expires_utc: Option<DateTime<Utc>>,
 }
 
 impl ProviderUsage {

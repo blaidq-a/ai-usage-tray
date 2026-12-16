@@ -8,6 +8,8 @@ mod i18n;
 mod models;
 mod pricing;
 mod providers;
+mod rate_guard;
+
 mod reactions;
 mod scanner;
 mod settings_ui;

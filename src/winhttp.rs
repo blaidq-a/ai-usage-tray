@@ -4,7 +4,8 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RETRY_AFTER,
+    WINHTTP_QUERY_STATUS_CODE,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
 };
 
@@ -25,6 +26,8 @@ pub(crate) unsafe fn disable_redirects(request: *mut std::ffi::c_void) -> Result
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
+    /// Raw `Retry-After` header (seconds or HTTP date), when the server sent one.
+    pub retry_after: Option<String>,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -195,6 +198,14 @@ pub fn https_request(
         } else {
             None
         };
+        let mut retry_text = [0u16; 64];
+        let mut retry_bytes = std::mem::size_of_val(&retry_text) as u32;
+        let retry_after = (WinHttpQueryHeaders(
+            h_request, WINHTTP_QUERY_RETRY_AFTER, ptr::null(),
+            retry_text.as_mut_ptr().cast(), &mut retry_bytes, ptr::null_mut(),
+        ) != 0)
+            .then(|| String::from_utf16_lossy(&retry_text[..retry_bytes as usize / 2]).trim().to_string())
+            .filter(|v| !v.is_empty());
         let body = read_body(expected, |chunk| {
             let mut count = 0;
             if WinHttpReadData(h_request, chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut count) == 0 {
@@ -210,6 +221,7 @@ pub fn https_request(
         Ok(HttpResponse {
             status: status_code as u16,
             body: body?,
+            retry_after,
         })
     }
 }

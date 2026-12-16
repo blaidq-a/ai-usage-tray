@@ -842,6 +842,9 @@ fn run_silent_cli_session(
             TerminateJobObject(h_job, 1);
         } else {
             GetExitCodeProcess(pi.hProcess, &mut exit_code);
+            // Lingering children (agy --bg-updater, conhost) may hold the pipe write ends; end
+            // them so the readers reach EOF. The job handle stays open until the reader is done.
+            TerminateJobObject(h_job, 0);
         }
 
         // Join the stdout reader before closing the job: it may still call TerminateJobObject.

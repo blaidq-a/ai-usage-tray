@@ -1615,6 +1615,9 @@ unsafe extern "system" fn flyout_wnd_proc(
             // The forced fetch left a fresh result in the rate guard; the app-wide refresh picks it up.
             PostMessageW(main_hwnd, WM_APP_ACTION, ACT_RECHECK_AUTH, 0);
             SetTimer(hwnd, TIMER_REDEEM_MSG, (REDEEM_MSG_SECS * 1000) as u32, None);
+            if IsWindowVisible(hwnd) != 0 {
+                resize_to_fit(hwnd, false);
+            }
             InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
@@ -1783,11 +1786,20 @@ unsafe extern "system" fn flyout_wnd_proc(
                         let answer = MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
                         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
                         st.modal_open = false;
-                        // Re-check: a second click could have started one while the dialog was open.
-                        if answer != IDOK || !st.redeem_running.insert(pid.clone()) {
+                        // A refresh may have changed the next credit while the dialog was open;
+                        // only send the one the user confirmed.
+                        let still_next = st.results.iter()
+                            .find(|p| p.provider_id == pid)
+                            .and_then(|p| p.reset_credits.as_ref())
+                            .and_then(|c| c.next_id.as_deref())
+                            == Some(credit.as_str());
+                        if answer != IDOK || !still_next || !st.redeem_running.insert(pid.clone()) {
                             return 0;
                         }
                         drop(st);
+                        if IsWindowVisible(hwnd) != 0 {
+                            resize_to_fit(hwnd, false);
+                        }
                         let window = hwnd as usize;
                         std::thread::spawn(move || {
                             let outcome = crate::reset_credits::redeem(&pid, &credit);
@@ -1862,6 +1874,9 @@ unsafe extern "system" fn flyout_wnd_proc(
                 InvalidateRect(hwnd, ptr::null(), 0);
             } else if wparam == TIMER_REDEEM_MSG {
                 KillTimer(hwnd, TIMER_REDEEM_MSG);
+                if IsWindowVisible(hwnd) != 0 {
+                    resize_to_fit(hwnd, false); // the message row is gone
+                }
                 InvalidateRect(hwnd, ptr::null(), 0);
             } else if wparam == TIMER_COPIED {
                 KillTimer(hwnd, TIMER_COPIED);

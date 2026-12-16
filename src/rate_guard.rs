@@ -128,7 +128,8 @@ fn guarded_at(
         }
         return shown;
     }
-    if result.status_code == "live" {
+    // Anything but a 429 or a transport error means the provider answered; start the next backoff fresh.
+    if result.status_code != "error" {
         st.failures = 0;
         st.retry_at = None;
     }

@@ -10,10 +10,10 @@ mod pricing;
 mod providers;
 mod rate_guard;
 mod reset_credits;
-
 mod reactions;
 mod scanner;
 mod settings_ui;
+mod sprite;
 mod winhttp;
 
 use crate::flyout::{

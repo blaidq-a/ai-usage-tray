@@ -1450,7 +1450,13 @@ pub fn redeem_claude_credit(grant_id: &str, request_id: &str) -> crate::reset_cr
     let signed_out = || RedeemOutcome::Failed(i18n::pick("Claude session missing", "Claude oturumu yok").into());
     let Ok(Some(creds)) = ClaudeCredentials::read(&claude_credentials_path()) else { return signed_out() };
     let org = creds.organization.clone().or_else(|| {
-        let raw = fs::read(user_home().join(".claude.json")).ok()?;
+        // Claude Code's account file grows with history; refuse anything absurdly large.
+        use std::io::Read;
+        let mut raw = Vec::new();
+        fs::File::open(user_home().join(".claude.json")).ok()?.take(16 * 1024 * 1024 + 1).read_to_end(&mut raw).ok()?;
+        if raw.len() > 16 * 1024 * 1024 {
+            return None;
+        }
         let v: Value = serde_json::from_slice(&raw).ok()?;
         v.pointer("/oauthAccount/organizationUuid").and_then(Value::as_str).map(str::to_string)
     });

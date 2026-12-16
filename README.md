@@ -40,6 +40,9 @@
 - **Antigravity Model Group Filtering:** Independently toggle **Gemini models** and **Claude & GPT models** right from the flyout drawer, Settings, or the tray right-click menu.
 - **Pin & HUD Mode (`⌖`) + Global Hotkey (`Ctrl + Alt + U`):** Pin and drag the card anywhere on screen as an always-on-top mini HUD, or toggle it instantly from any app or game.
 - **Dynamic System Tray Icon & Notifications:** 4 tray icon styles (`Lowest %`, `Dual Bar`, `Claude %`, `Minimal Dot`) plus optional low-limit threshold and quota-reset Windows notifications.
+- **Rate-Limit Guard (all providers):** Honors `Retry-After`, backs off exponentially on HTTP 429, never polls a provider more than once every 2 minutes, and keeps showing the last values greyed out with a countdown instead of an error.
+- **Use Reset Credits In-App:** When Claude or Codex grants you rate-limit reset credits, a **Reset** button appears in the flyout; after a confirmation it redeems the credit directly through the official endpoints.
+- **Playful Logos:** Click a provider logo for mood lines, combos and celebrations; drag it anywhere on screen and it flies home by parachute or jetpack. Now and then a clicked logo takes a joyride across every connected monitor.
 - **Zero Console Window Flash:** Background CLI queries (`agy`, `gh`) run via native Win32 `CreateProcessW` with `CREATE_NO_WINDOW` + `SW_HIDE` redirected pipes.
 
 ---
@@ -49,7 +52,7 @@
 | Provider | How It Connects | Metrics Shown |
 |---|---|---|
 | **Claude** | Auto-reads `~/.claude/.credentials.json` (or manual OAuth token) | `5H`, `WK`, Sonnet/Opus/Extra limits, real plan badge, local JSONL token & cost stats |
-| **Antigravity** | Auto-runs official `agy -p "/usage"` CLI (zero token required) + manual fallback | `5H` & `WK` for Gemini models and Claude/GPT models (toggleable), local session chart |
+| **Antigravity** | Auto-runs official `agy usage --json` CLI (zero token required) + manual fallback | `5H` & `WK` for Gemini models and Claude/GPT models (toggleable), local session chart |
 | **OpenAI Codex** | Auto-reads `~/.codex/auth.json` (or manual token) | `5H`, `WK`, real plan badge, credit balance, local JSONL stats |
 | **GitHub Copilot** | Auto via `gh auth token` (or GitHub PAT) | Monthly Premium Requests, Chat, Completions, real plan badge |
 | **Gemini CLI** | `~/.gemini/oauth_creds.json` (for Workspace/enterprise accounts) | Pro & Flash model quotas |

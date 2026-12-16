@@ -1,6 +1,6 @@
 ﻿[package]
 name = "ai-usage-tray"
-version = "2.1.1"
+version = "2.2.0"
 edition = "2021"
 description = "Ultra-lightweight native Windows system tray monitor for AI usage quotas"
 

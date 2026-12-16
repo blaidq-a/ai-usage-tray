@@ -9,6 +9,7 @@ mod models;
 mod pricing;
 mod providers;
 mod rate_guard;
+mod reset_credits;
 
 mod reactions;
 mod scanner;

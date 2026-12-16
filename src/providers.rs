@@ -105,6 +105,13 @@ extern "system" {
         lp_number_of_bytes_read: *mut u32,
         lp_overlapped: *mut c_void,
     ) -> i32;
+    fn WriteFile(
+        h_file: HANDLE,
+        lp_buffer: *const u8,
+        n_number_of_bytes_to_write: u32,
+        lp_number_of_bytes_written: *mut u32,
+        lp_overlapped: *mut c_void,
+    ) -> i32;
     fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> HANDLE;
     fn SetInformationJobObject(
         h_job: HANDLE,
@@ -622,6 +629,20 @@ fn run_silent_cli(exe: &Path, args: &[&str], timeout_secs: u64) -> Result<(i32, 
 }
 
 fn run_silent_cli_in(exe: &Path, args: &[&str], timeout_secs: u64, cwd: &Path) -> Result<(i32, String, String), String> {
+    run_silent_cli_session(exe, args, timeout_secs, cwd, None, None)
+}
+
+/// Like `run_silent_cli_in`, for a CLI that talks over stdin/stdout (`codex app-server`): writes
+/// `input` and keeps stdin open, then stops the whole process tree as soon as `done(stdout)`
+/// holds. Still on the hidden desktop inside the job.
+fn run_silent_cli_session(
+    exe: &Path,
+    args: &[&str],
+    timeout_secs: u64,
+    cwd: &Path,
+    input: Option<&[u8]>,
+    done: Option<fn(&str) -> bool>,
+) -> Result<(i32, String, String), String> {
     let (application, shim) = cli_invocation(exe, args).map_err(|e| e.to_string())?;
 
     let mut command = OsString::from("\"");
@@ -672,6 +693,18 @@ fn run_silent_cli_in(exe: &Path, args: &[&str], timeout_secs: u64, cwd: &Path) -
         }
         SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
         SetHandleInformation(err_rd, HANDLE_FLAG_INHERIT, 0);
+        let mut in_rd: HANDLE = ptr::null_mut();
+        let mut in_wr: HANDLE = ptr::null_mut();
+        if input.is_some() {
+            if CreatePipe(&mut in_rd, &mut in_wr, &sa, 0) == 0 {
+                CloseHandle(out_rd);
+                CloseHandle(out_wr);
+                CloseHandle(err_rd);
+                CloseHandle(err_wr);
+                return Err("CreatePipe stdin failed".to_string());
+            }
+            SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
+        }
 
         let nul_w = to_wide_z("NUL");
         let nul_h = CreateFileW(
@@ -688,7 +721,13 @@ fn run_silent_cli_in(exe: &Path, args: &[&str], timeout_secs: u64, cwd: &Path) -
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
         si.wShowWindow = 0; // SW_HIDE
-        si.hStdInput = if nul_h != INVALID_HANDLE_VALUE { nul_h } else { ptr::null_mut() };
+        si.hStdInput = if !in_rd.is_null() {
+            in_rd
+        } else if nul_h != INVALID_HANDLE_VALUE {
+            nul_h
+        } else {
+            ptr::null_mut()
+        };
         si.hStdOutput = out_wr;
         si.hStdError = err_wr;
         if use_hidden_desk {
@@ -715,11 +754,17 @@ fn run_silent_cli_in(exe: &Path, args: &[&str], timeout_secs: u64, cwd: &Path) -
         if nul_h != INVALID_HANDLE_VALUE && !nul_h.is_null() {
             CloseHandle(nul_h);
         }
+        if !in_rd.is_null() {
+            CloseHandle(in_rd);
+        }
         drop(spawn_guard);
 
         if created == 0 {
             CloseHandle(out_rd);
             CloseHandle(err_rd);
+            if !in_wr.is_null() {
+                CloseHandle(in_wr);
+            }
             return Err("CreateProcessW failed".to_string());
         }
 
@@ -746,15 +791,24 @@ fn run_silent_cli_in(exe: &Path, args: &[&str], timeout_secs: u64, cwd: &Path) -
             CloseHandle(pi.hProcess);
             CloseHandle(out_rd);
             CloseHandle(err_rd);
+            if !in_wr.is_null() {
+                CloseHandle(in_wr);
+            }
             return Err(format!("Could not configure CLI job: {err}"));
         }
 
         ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
 
+        if let Some(input) = input {
+            let mut written: u32 = 0;
+            WriteFile(in_wr, input.as_ptr(), input.len() as u32, &mut written, ptr::null_mut());
+        }
+
         let out_rd_num = out_rd as usize;
         let err_rd_num = err_rd as usize;
-        let read_all = |h_num: usize| -> String {
+        let job_num = h_job as usize;
+        let read_all = move |h_num: usize, done: Option<fn(&str) -> bool>| -> String {
             let h = h_num as HANDLE;
             let mut data = Vec::with_capacity(4096);
             let mut buf = [0u8; 4096];
@@ -768,13 +822,18 @@ fn run_silent_cli_in(exe: &Path, args: &[&str], timeout_secs: u64, cwd: &Path) -
                 if data.len() > 256 * 1024 {
                     break;
                 }
+                if done.is_some_and(|done| done(&String::from_utf8_lossy(&data))) {
+                    // The answer is in; end the server instead of waiting for it to exit.
+                    TerminateJobObject(job_num as HANDLE, 0);
+                    break;
+                }
             }
             CloseHandle(h);
             String::from_utf8_lossy(&data).to_string()
         };
 
-        let out_t = std::thread::spawn(move || read_all(out_rd_num));
-        let err_t = std::thread::spawn(move || read_all(err_rd_num));
+        let out_t = std::thread::spawn(move || read_all(out_rd_num, done));
+        let err_t = std::thread::spawn(move || read_all(err_rd_num, None));
 
         let wait_res = WaitForSingleObject(pi.hProcess, (timeout_secs * 1000) as u32);
         let mut exit_code: u32 = 1;
@@ -785,11 +844,15 @@ fn run_silent_cli_in(exe: &Path, args: &[&str], timeout_secs: u64, cwd: &Path) -
             GetExitCodeProcess(pi.hProcess, &mut exit_code);
         }
 
+        // Join the stdout reader before closing the job: it may still call TerminateJobObject.
+        let stdout = out_t.join().unwrap_or_default();
+        if !in_wr.is_null() {
+            CloseHandle(in_wr);
+        }
         // Closing h_job cleanly terminates any lingering bg-updater child processes
         CloseHandle(h_job);
         CloseHandle(pi.hProcess);
 
-        let stdout = out_t.join().unwrap_or_default();
         let stderr = err_t.join().unwrap_or_default();
         if timed_out {
             Err("Timeout".to_string())
@@ -837,6 +900,7 @@ struct ClaudeCredentials {
     expires_at_ms: Option<i64>,
     account: u64,
     plan: Option<String>,
+    organization: Option<String>,
 }
 
 const MAX_CREDENTIALS_BYTES: u64 = 1024 * 1024;
@@ -879,6 +943,7 @@ impl ClaudeCredentials {
             expires_at_ms: oauth.get("expiresAt").and_then(Value::as_i64).filter(|ms| *ms > 0),
             account: hasher.finish(),
             plan: parse_claude_plan(field("subscriptionType"), field("rateLimitTier")),
+            organization: Some(field("organizationUuid").to_string()).filter(|o| !o.is_empty()),
         })
     }
 
@@ -978,7 +1043,7 @@ impl ClaudeCredentials {
         https_request(
             "GET",
             "api.anthropic.com",
-            "/api/oauth/usage",
+            "/api/oauth/usage?cedar_ember=1",
             &[
                 ("Authorization", &auth_header),
                 ("anthropic-beta", "oauth-2025-04-20"),
@@ -1119,6 +1184,7 @@ fn fetch_claude_quota() -> ProviderUsage {
                     u.is_connected = true;
                     u.status_code = "live".to_string();
                     u.last_updated_utc = Some(Utc::now());
+                    u.reset_credits = crate::reset_credits::parse_claude(&v, Utc::now());
                     cache.last_good = Some(u.clone());
                     save_claude_last_good(cache.account, &u);
                 }
@@ -1346,6 +1412,127 @@ fn apply_antigravity_manual(mut u: ProviderUsage, settings: &AppSettings) -> Pro
     u
 }
 
+/// Codex reset credits, asked at most every 15 minutes (they rarely change) unless a redeem
+/// cleared the cache. A failed request keeps the last answer.
+fn codex_reset_credits(auth_header: &str, account_id: &str) -> Option<crate::models::ResetCredits> {
+    let mut cache = CODEX_CREDITS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Utc::now();
+    if let Some((at, key, credits)) = cache.as_ref() {
+        if key == account_id && (now - *at).num_minutes() < 15 {
+            return credits.clone();
+        }
+    }
+    let mut headers = vec![("Authorization", auth_header), ("Accept", "application/json")];
+    if !account_id.is_empty() {
+        headers.push(("Chatgpt-Account-Id", account_id));
+    }
+    let fresh = https_request("GET", "chatgpt.com", "/backend-api/wham/rate-limit-reset-credits", &headers, None, 8000)
+        .ok()
+        .filter(|r| r.status == 200)
+        .and_then(|r| serde_json::from_str::<Value>(&r.body).ok())
+        .map(|v| crate::reset_credits::parse_codex(&v, now));
+    let credits = match fresh {
+        Some(credits) => credits,
+        None => cache.as_ref().filter(|(_, key, _)| key == account_id).and_then(|(_, _, c)| c.clone()),
+    };
+    *cache = Some((now, account_id.to_string(), credits.clone()));
+    credits
+}
+
+static CODEX_CREDITS: Mutex<Option<(DateTime<Utc>, String, Option<crate::models::ResetCredits>)>> = Mutex::new(None);
+
+/// Redeems a Claude reset grant. The caller has the user's confirmation.
+pub fn redeem_claude_credit(grant_id: &str, request_id: &str) -> crate::reset_credits::RedeemOutcome {
+    use crate::reset_credits::{claude_outcome, RedeemOutcome};
+    let signed_out = || RedeemOutcome::Failed(i18n::pick("Claude session missing", "Claude oturumu yok").into());
+    let Ok(Some(creds)) = ClaudeCredentials::read(&claude_credentials_path()) else { return signed_out() };
+    let org = creds.organization.clone().or_else(|| {
+        let raw = fs::read(user_home().join(".claude.json")).ok()?;
+        let v: Value = serde_json::from_slice(&raw).ok()?;
+        v.pointer("/oauthAccount/organizationUuid").and_then(Value::as_str).map(str::to_string)
+    });
+    let Some(org) = org.filter(|o| o.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && !o.is_empty()) else {
+        return signed_out();
+    };
+    let auth = format!("Bearer {}", creds.token);
+    let body = serde_json::json!({"program": "cedar_ember", "grant_id": grant_id, "request_id": request_id}).to_string();
+    let path = format!("/api/organizations/{org}/reset_rate_limits");
+    let resp = https_request(
+        "POST",
+        "api.anthropic.com",
+        &path,
+        &[
+            ("Authorization", &auth),
+            ("anthropic-beta", "oauth-2025-04-20"),
+            ("User-Agent", CLAUDE_CODE_USER_AGENT),
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        Some(&body),
+        25000,
+    );
+    match resp {
+        Ok(r) if r.status == 200 => serde_json::from_str::<Value>(&r.body)
+            .ok()
+            .and_then(|v| v.get("result").and_then(Value::as_str).map(claude_outcome))
+            .unwrap_or(RedeemOutcome::Unavailable),
+        Ok(r) if r.status == 429 => RedeemOutcome::Failed(i18n::pick("rate limited", "hız sınırı").into()),
+        Ok(r) if matches!(r.status, 401 | 403) => signed_out(),
+        Ok(r) => RedeemOutcome::Failed(format!("HTTP {}", r.status)),
+        Err(e) => RedeemOutcome::Failed(e),
+    }
+}
+
+/// Redeems a Codex reset credit through `codex app-server`, hidden like every other CLI call.
+pub fn redeem_codex_credit(idempotency_key: &str) -> crate::reset_credits::RedeemOutcome {
+    use crate::reset_credits::RedeemOutcome;
+    let Some(codex) = resolve_cli("codex") else {
+        return RedeemOutcome::Failed(i18n::pick("Codex CLI not found", "Codex CLI bulunamadı").into());
+    };
+    let input = [
+        serde_json::json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "ai-usage-tray", "version": env!("CARGO_PKG_VERSION")}}}),
+        serde_json::json!({"method": "initialized"}),
+        serde_json::json!({"id": 2, "method": "account/rateLimitResetCredit/consume", "params": {"idempotencyKey": idempotency_key}}),
+    ]
+    .iter()
+    .map(|m| m.to_string() + "\n")
+    .collect::<String>();
+    let cwd = match prepare_app_dir(&settings_dir(), &local_app_data()) {
+        Ok(cwd) => cwd,
+        Err(e) => return RedeemOutcome::Failed(e.to_string()),
+    };
+    let result = run_silent_cli_session(&codex, &["app-server"], 20, &cwd, Some(input.as_bytes()), Some(codex_answer_line_ready));
+    *CODEX_CREDITS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    match result {
+        Ok((_, stdout, _)) => codex_consume_outcome(&stdout),
+        Err(e) => RedeemOutcome::Failed(e),
+    }
+}
+
+fn codex_answer_line(stdout: &str) -> Option<Value> {
+    stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .find(|v| v.get("id").and_then(Value::as_i64) == Some(2))
+}
+
+fn codex_answer_line_ready(stdout: &str) -> bool {
+    codex_answer_line(stdout).is_some()
+}
+
+fn codex_consume_outcome(stdout: &str) -> crate::reset_credits::RedeemOutcome {
+    use crate::reset_credits::{codex_outcome, RedeemOutcome};
+    match codex_answer_line(stdout) {
+        Some(v) => match v.pointer("/result/outcome").and_then(Value::as_str) {
+            Some(outcome) => codex_outcome(outcome),
+            None => RedeemOutcome::Failed(
+                v.pointer("/error/message").and_then(Value::as_str).unwrap_or("no outcome").to_string(),
+            ),
+        },
+        None => RedeemOutcome::Failed(i18n::pick("Codex did not answer", "Codex yanıt vermedi").into()),
+    }
+}
+
 fn fetch_codex(settings: &AppSettings) -> ProviderUsage {
     let mut u = ProviderUsage {
         provider_id: "codex".to_string(),
@@ -1388,6 +1575,7 @@ fn fetch_codex(settings: &AppSettings) -> ProviderUsage {
     }
 
     let auth_header = format!("Bearer {}", token);
+    let account_id = json.pointer("/tokens/account_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
     match https_request(
         "GET",
         "chatgpt.com",
@@ -1450,6 +1638,7 @@ fn fetch_codex(settings: &AppSettings) -> ProviderUsage {
                 u.is_connected = true;
                 u.status_code = "live".to_string();
                 u.last_updated_utc = Some(Utc::now());
+                u.reset_credits = codex_reset_credits(&auth_header, &account_id);
             }
         }
         Ok(r) if r.status == 429 => mark_rate_limited(&mut u, &r),
@@ -1940,6 +2129,17 @@ mod claude_tests {
     use super::*;
 
     #[test]
+    fn codex_consume_reads_the_matching_answer() {
+        use crate::reset_credits::RedeemOutcome;
+        let out = "{\"id\":1,\"result\":{}}\n{\"method\":\"x\"}\n{\"id\":2,\"result\":{\"outcome\":\"reset\"}}\n";
+        assert_eq!(codex_consume_outcome(out), RedeemOutcome::Reset);
+        let err = "{\"id\":2,\"error\":{\"code\":-1,\"message\":\"nope\"}}\n";
+        assert_eq!(codex_consume_outcome(err), RedeemOutcome::Failed("nope".into()));
+        assert!(matches!(codex_consume_outcome("{\"id\":1}"), RedeemOutcome::Failed(_)));
+        assert!(!codex_answer_line_ready("{\"id\":1}\n{\"id\":2"));
+    }
+
+    #[test]
     fn agy_usage_json_extracts_response_text() {
         let out = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-20T10:47:22Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n","command":{"name":"usage"}}"#;
         let table = parse_agy_usage_json(out).unwrap();
@@ -2112,6 +2312,26 @@ mod claude_tests {
     }
 
     #[test]
+    fn silent_session_echoes_stdin_and_stops_when_done() {
+        let root = std::env::temp_dir().join(format!("ai-tray-shim-session-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let shim = root.join("cli.bat");
+        // Echoes stdin line by line and never exits on its own while stdin stays open.
+        fs::write(&shim, concat!(
+            "@echo off\r\n",
+            "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -Command ",
+            "\"while ($true) { $l = [Console]::In.ReadLine(); if ($l -ne $null) { [Console]::Out.WriteLine('got ' + $l); [Console]::Out.Flush() } }\"\r\n",
+        )).unwrap();
+        let started = std::time::Instant::now();
+        let (_, stdout, _) = run_silent_cli_session(
+            &shim, &[], 20, &root, Some(b"ping\n"), Some(|out: &str| out.contains("got ping")),
+        ).unwrap();
+        assert!(stdout.contains("got ping"), "{stdout}");
+        assert!(started.elapsed().as_secs() < 15, "did not stop early");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn silent_shim_timeout_terminates_the_child() {
         use windows_sys::Win32::System::Threading::OpenProcess;
 
@@ -2143,6 +2363,7 @@ mod claude_tests {
             expires_at_ms: Some(Utc::now().timestamp_millis() - 1000),
             account: 1,
             plan: None,
+            organization: None,
         };
         assert!(matches!(credentials.quota(), Ok(None)));
     }
